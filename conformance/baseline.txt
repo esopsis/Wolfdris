@@ -1,11 +1,7 @@
 # Idris 2 tests expected to FAIL under wolfram (scripts/conformance.sh compares against this).
-# 2026-10-30: 99/108 pass (after the op-table dispatch fix: chez/newints and prelude/bind001 now finish in time). Buckets in docs/conformance.md.
+# 2026-11-01: 103/108 pass (Data.Buffer done). Buckets in docs/conformance.md.
 allbackends/popen2
-base/system_file_copyFile
 base/system_file_popen
 base/system_run
-chez/buffer001
-chez/chez004
 contrib/json_001
-contrib/system_directory_tree_copyDir
 idris2/misc/golden001

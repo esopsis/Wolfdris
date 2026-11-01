@@ -382,10 +382,13 @@ strerrors = <|0 -> "Success", 1 -> "Operation not permitted", 2 -> "No such file
 strerror[e_, _] := Lookup[strerrors, e, "Unknown error " <> intString[e]];
 
 (* ---- Files ---- *)
-(* Handles are inert FileH[h]. Files opened for reading are loaded whole into
-   fbuf[h] and read with C stdio semantics (fpos[h] is the next character;
-   feofFlag[h] is only set once a read hits the end). Handles 0, 1, 2 are
-   stdin, stdout, stderr. *)
+(* Handles are inert FileH[h]. Files opened for reading are loaded whole as
+   bytes, fbytes[h]; text reads use fbuf[h], the bytes decoded as UTF-8 on
+   first use, with C stdio semantics (fpos[h] is the next character;
+   feofFlag[h] is only set once a read hits the end). Buffer reads
+   (readBufferData) take raw bytes from fbpos[h]: text and buffer reads on
+   one handle keep separate positions (chez shares one FILE*; nothing in
+   base mixes them). Handles 0, 1, 2 are stdin, stdout, stderr. *)
 
 (* wolframscript gives -file scripts no readable stdin stream: all of stdin
    arrives up front in $ScriptInputString, as raw UTF-8 bytes one per
@@ -396,7 +399,12 @@ stdinBuf := stdinBuf = If[StringQ[$ScriptInputString],
       Quiet[FromCharacterCode[bytes, "UTF-8"]], $ScriptInputString]],
   ""];
 fbuf[0] := fbuf[0] = stdinBuf;
+fbytes[0] := fbytes[0] = If[StringQ[$ScriptInputString],
+  With[{codes = ToCharacterCode[$ScriptInputString]},
+    If[codes === {} || Max[codes] < 256, codes, ToCharacterCode[$ScriptInputString, "UTF-8"]]],
+  {}];
 fpos[0] = 1;
+fbpos[0] = 0;
 fileCount = 2;
 
 atEnd[h_] := fpos[h] > StringLength[fbuf[h]];
@@ -424,10 +432,46 @@ readCharH[h_] := If[atEnd[h], feofFlag[h] = True; -1,
 getStr[_] := StringDelete[readLineH[0], "\n" ~~ EndOfString];
 getChar[_] := Max[readCharH[0], 0];
 
-readFileUTF8[name_] := With[{bytes = Quiet[ReadByteArray[name]]},
-  Which[bytes === EndOfFile, "",
-        Head[bytes] === ByteArray, FromCharacterCode[Normal[bytes], "UTF-8"],
+readFileBytes[name_] := With[{bytes = Quiet[ReadByteArray[name]]},
+  Which[bytes === EndOfFile, {},
+        Head[bytes] === ByteArray, Normal[bytes],
         True, $Failed]];
+(* UTF-8 bytes -> string. Invalid sequences become U+FFFD, one per maximal
+   invalid subpart (Unicode's recommended practice), as chez's utf8->string
+   does; WL's own decoder passes invalid bytes through as Latin-1. *)
+decodeUTF8[{}] := "";
+decodeUTF8[bytes_List] := With[{s = Quiet[FromCharacterCode[bytes, "UTF-8"]]},
+  (* WL also decodes encoded surrogates (ED A0 80), which UTF-8 forbids *)
+  If[StringQ[s] && Quiet[ToCharacterCode[s, "UTF-8"]] === bytes
+      && NoneTrue[ToCharacterCode[s], 16^^D800 <= # <= 16^^DFFF &], s,
+    FromCharacterCode[utf8Codes[bytes]]]];
+(* the byte ranges allowed after each lead byte (the first continuation
+   byte's range is narrower for E0, ED, F0, F4) *)
+utf8Lead[b_] := Which[
+  b <= 16^^7F, {},
+  16^^C2 <= b <= 16^^DF, {{16^^80, 16^^BF}},
+  b == 16^^E0, {{16^^A0, 16^^BF}, {16^^80, 16^^BF}},
+  b == 16^^ED, {{16^^80, 16^^9F}, {16^^80, 16^^BF}},
+  16^^E1 <= b <= 16^^EF, {{16^^80, 16^^BF}, {16^^80, 16^^BF}},
+  b == 16^^F0, {{16^^90, 16^^BF}, {16^^80, 16^^BF}, {16^^80, 16^^BF}},
+  b == 16^^F4, {{16^^80, 16^^8F}, {16^^80, 16^^BF}, {16^^80, 16^^BF}},
+  16^^F1 <= b <= 16^^F3, {{16^^80, 16^^BF}, {16^^80, 16^^BF}, {16^^80, 16^^BF}},
+  True, None];
+utf8Codes[bytes_] := Module[{n = Length[bytes], i = 1, b, need, j, ok, cp},
+  Flatten[Reap[While[i <= n,
+    b = bytes[[i]]; need = utf8Lead[b];
+    Which[
+      need === {}, Sow[b]; i++,
+      need === None, Sow[16^^FFFD]; i++,
+      True,
+        j = 0; ok = True;
+        While[ok && j < Length[need],
+          If[i + j + 1 <= n && need[[j + 1, 1]] <= bytes[[i + j + 1]] <= need[[j + 1, 2]], j++, ok = False]];
+        If[ok,
+          cp = BitAnd[b, Switch[Length[need], 1, 16^^1F, 2, 16^^0F, 3, 16^^07]];
+          Do[cp = 64 cp + BitAnd[bytes[[i + m]], 16^^3F], {m, Length[need]}];
+          Sow[cp]; i += Length[need] + 1,
+          Sow[16^^FFFD]; i += j + 1]]]][[2]]]];
 
 openFile[name_, mode_, _] := Module[{m = StringDelete[mode, "b"], h, s},
   Which[
@@ -435,9 +479,11 @@ openFile[name_, mode_, _] := Module[{m = StringDelete[mode, "b"], h, s},
       Which[
         DirectoryQ[name], setErrno[21]; nullPtr,
         !FileExistsQ[name], setErrno[2]; nullPtr,
-        True, s = readFileUTF8[name];
+        True, s = readFileBytes[name];
           If[s === $Failed, setErrno[13]; nullPtr,
-            h = ++fileCount; fbuf[h] = s; fpos[h] = 1; fname[h] = name; FileH[h]]],
+            h = ++fileCount; fbytes[h] = s; fbpos[h] = 0; fpos[h] = 1; fname[h] = name;
+            With[{k = h}, fbuf[k] := fbuf[k] = decodeUTF8[fbytes[k]]];
+            FileH[h]]],
     StringStartsQ[m, "w" | "a"],
       If[!DirectoryQ[DirectoryName[ExpandFileName[name]]], setErrno[2]; nullPtr,
         s = Quiet[If[StringStartsQ[m, "a"], OpenAppend, OpenWrite][name, BinaryFormat -> True]];
@@ -461,7 +507,7 @@ fileEOF[FileH[h_], _] := Boole[TrueQ[feofFlag[h]]];
 fileError[FileH[_], _] := 0;
 fileErrno[_] := Switch[lastErrno, 2, 2, 13, 3, 17, 4, _, lastErrno + 5];
 flushFile[FileH[_], _] := 0;
-fileSize[FileH[h_], _] := If[StringQ[fbuf[h]], Length[ToCharacterCode[fbuf[h], "UTF-8"]],
+fileSize[FileH[h_], _] := If[ListQ[fbytes[h]], Length[fbytes[h]],
   If[StringQ[fname[h]], Replace[Quiet[FileByteCount[fname[h]]], Except[_Integer] -> -1], -1]];
 fileIsTTY[FileH[_], _] := 0;
 removeFile[name_, _] := If[FileExistsQ[name] && !DirectoryQ[name],
@@ -543,6 +589,81 @@ arrayGet[Arr[i_], k_] := If[0 <= k < Length[arrays[i]], arrays[i][[k + 1]],
 arraySet[Arr[i_], k_, v_] := If[0 <= k < Length[arrays[i]],
   arrays[[Key[i], k + 1]] = v; unit,
   crash["arraySet: index out of bounds"]];
+
+(* ---- Buffers (Data.Buffer, System.File.Buffer) ---- *)
+(* A buffer is a packed list of byte values in a Module variable s, handed
+   around as Buf[s]. Buf is HoldAll, so the symbol, not its value, travels
+   through generated code, and a write through any copy of the handle is
+   seen through all of them; WL frees the list once no handle is left.
+   (Measured per byte written: 2.7 us; a list inside an association, like
+   arrays above, 41 us; ByteArray has no in-place Part assignment.)
+   Layout as chez: little-endian, Int is 64 bits; an offset out of range
+   crashes. *)
+SetAttributes[Buf, HoldAll];
+newBuffer[n_, _] := Module[{b}, b = ConstantArray[0, Max[n, 0]]; Buf[b]];
+bufferSize[Buf[s_]] := Length[s];
+bufCheck[size_, k_, w_] := If[k < 0 || w < 0 || k + w > size,
+  crash["Buffer: bytes " <> intString[k] <> ".." <> intString[k + w - 1]
+    <> " out of range (size " <> intString[size] <> ")"]];
+
+(* w-byte integers: unsigned, signed (two's complement); set wraps *)
+bufUnsigned[Buf[s_], k_, w_] := (bufCheck[Length[s], k, w];
+  FromDigits[Reverse[s[[k + 1 ;; k + w]]], 256]);
+bufGetU[w_][b_, k_, _] := bufUnsigned[b, k, w];
+bufGetS[w_][b_, k_, _] := With[{u = bufUnsigned[b, k, w]}, If[u >= 2^(8 w - 1), u - 2^(8 w), u]];
+bufSet[w_][Buf[s_], k_, v_, _] := (bufCheck[Length[s], k, w];
+  s[[k + 1 ;; k + w]] = Reverse[IntegerDigits[Mod[v, 2^(8 w)], 256, w]]; unit);
+
+(* Doubles as their exact IEEE bit patterns: ImportByteArray[..., "Real64"]
+   gets subnormals wrong (see Double above). There is no signed zero. *)
+doubleBits[x_] := Which[
+  x === Infinity, 16^^7FF0000000000000,
+  x === -Infinity, 16^^FFF0000000000000,
+  nanQ[x], nanBits,
+  True, With[{r = SetPrecision[x, Infinity]}, If[r == 0, 0, finiteBits[r]]]];
+(* e2 = Floor[Log2[a]] from bit lengths, as in fromExact *)
+finiteBits[r_] := Module[{a = Abs[r], e2, sign = If[r < 0, 2^63, 0]},
+  e2 = BitLength[Numerator[a]] - BitLength[Denominator[a]];
+  If[a < 2^e2, e2--];
+  If[e2 < -1022, sign + a 2^1074,
+    sign + (e2 + 1023) 2^52 + (a 2^(52 - e2) - 2^52)]];
+bitsDouble[b_] := Module[{sign = If[b >= 2^63, -1, 1], e = BitAnd[BitShiftRight[b, 52], 2047],
+    m = BitAnd[b, 2^52 - 1]},
+  Which[e == 2047, If[m == 0, sign Infinity, Indeterminate],
+    e == 0, fromExact[sign m 2^-1074],
+    True, fromExact[sign (2^52 + m) 2^(e - 1075)]]];
+nanBits = 16^^7FF8000000000000;
+bufGetDouble[b_, k_, _] := bitsDouble[bufUnsigned[b, k, 8]];
+bufSetDouble[b_, k_, v_, w_] := bufSet[8][b, k, doubleBits[v], w];
+
+(* Strings as UTF-8 bytes *)
+stringByteLength[str_] := Length[ToCharacterCode[str, "UTF-8"]];
+bufSetString[Buf[s_], k_, str_, _] := With[{bytes = ToCharacterCode[str, "UTF-8"]},
+  bufCheck[Length[s], k, Length[bytes]];
+  If[bytes =!= {}, s[[k + 1 ;; k + Length[bytes]]] = bytes]; unit];
+bufGetString[Buf[s_], k_, n_, _] := (bufCheck[Length[s], k, n];
+  decodeUTF8[s[[k + 1 ;; k + n]]]);
+
+(* The right-hand side is taken before the assignment, so an overlapping
+   copy within one buffer behaves like memmove *)
+bufCopy[Buf[src_], start_, n_, Buf[dst_], loc_, _] := (
+  bufCheck[Length[src], start, n]; bufCheck[Length[dst], loc, n];
+  If[n > 0, dst[[loc + 1 ;; loc + n]] = src[[start + 1 ;; start + n]]]; unit);
+
+(* fread / fwrite of raw bytes *)
+readBufferData[FileH[h_], Buf[s_], off_, max_, _] := Module[{bytes = fbytes[h], p, k},
+  If[!ListQ[bytes], 0,
+    p = fbpos[h]; k = Max[0, Min[max, Length[bytes] - p]];
+    If[k < max, feofFlag[h] = True];
+    bufCheck[Length[s], off, k];
+    If[k > 0, s[[off + 1 ;; off + k]] = bytes[[p + 1 ;; p + k]]];
+    fbpos[h] = p + k; k]];
+writeBufferData[FileH[h_], Buf[s_], off_, n_, _] := (bufCheck[Length[s], off, n];
+  With[{bytes = s[[off + 1 ;; off + n]]}, Which[
+    h == 1, WriteString[$Output, decodeUTF8[bytes]]; n,
+    h == 2, WriteString[Streams["stderr"], decodeUTF8[bytes]]; n,
+    Head[fstream[h]] === OutputStream, BinaryWrite[fstream[h], bytes, "UnsignedInteger8"]; n,
+    True, 0]]);
 
 osName[] := Switch[$OperatingSystem, "Windows", "windows", "MacOSX", "darwin", _, "unix"];
 

@@ -500,6 +500,43 @@ solution** when the solver stops early.
   primitive table's dispatch — fixed, see "Speed"; now ~1.4 ms per
   3-body evaluation (10 periods: 6.4 s).
 
+### Buffers (2026-11-01)
+
+`Data.Buffer` and `System.File.Buffer` (which `copyFile` uses): ~30
+scheme/RefC-only foreigns, mapped in `Foreign.idr` to the runtime's
+"Buffers" section. Semantics copied from chez v0.8.0 `support.ss`:
+little-endian, **`Int` is 64-bit** (the Node backend uses 32),
+`setString` copies UTF-8 bytes, `copyData` is memmove. Test:
+`tests/buffers` (differential, byte for byte).
+- **Storage, measured (WL 15.0):** a packed integer list in a `Module`
+  variable, handle `Buf[s]` with **`Buf` HoldAll** so the symbol, not its
+  value, travels through generated code (a write through one copy of the
+  handle is seen through all; WL frees the list when no handle is left).
+  2.7 µs per byte written vs 41 µs for a list inside an association (the
+  `arrays` pattern); `ByteArray` has no in-place `Part` assignment. 8
+  bytes of memory per buffer byte.
+- Typed access is one generic pair per width: table entries
+  `bufSet[w]`, `bufGetU[w]`, `bufGetS[w]` (a foreign table entry is
+  pasted in as the head, so `bufSet[2][buf, k, v, world]` works).
+- **Doubles by exact bit patterns** (`doubleBits` / `bitsDouble` via
+  `fromExact`), not `ImportByteArray`; subnormals and infinities match
+  chez.
+- **Chez doesn't bounds-check buffers** (compiled at optimize-level 3):
+  writing 8 bytes at offset 44 of a 48-byte buffer silently writes past
+  the end. We crash instead (`Buffer: bytes 44..51 out of range (size
+  48)`) — deliberate divergence.
+- **Invalid UTF-8 → U+FFFD**, one per maximal invalid subpart, as chez's
+  `utf8->string`. WL's `FromCharacterCode[…, "UTF-8"]` passes invalid
+  bytes through as Latin-1 and accepts encoded surrogates (`ED A0 80`),
+  so `decodeUTF8` checks the round trip and surrogates and otherwise
+  decodes byte by byte (`utf8Codes`). Also used for text files now.
+- **Files keep raw bytes:** a read handle holds `fbytes[h]` (loaded at
+  open); its text `fbuf[h]` is decoded on first text read. `fileSize` is
+  the byte count (it used to measure the decoded text, wrong for binary
+  files). `readBufferData` reads from its own byte position `fbpos[h]`:
+  text and buffer reads on one handle don't share a position (chez shares
+  one `FILE*`; nothing in base mixes them).
+
 ### Speed (2026-10-24)
 
 Measured on the three "too slow" conformance tests (scaled-down copies,
@@ -645,9 +682,9 @@ wrappers to primitive element types.
    stdin, IORefs/arrays done; 8/8 differential tests pass.
    **Conformance 2026-10-22:** Idris's own test suite runs against us
    (`scripts/conformance.sh`, [docs/conformance.md](docs/conformance.md)):
-   **96/108 pass**; after step 4: **97/108**; after the speed work: **97–98/108**; after the op-table dispatch fix (2026-10-30): **99/108** (newints, bind001 now in time). Remaining buckets: speed,
-   `Data.Buffer` (mechanical), processes (`system`/`popen`, needs a
-   Windows-vs-WSL shell decision first).
+   **96/108 pass**; after step 4: **97/108**; after the speed work: **97–98/108**; after the op-table dispatch fix (2026-10-30): **99/108** (newints, bind001 now in time); after Data.Buffer (2026-11-01): **103/108**. Remaining buckets: speed (json_001),
+   processes (`system`/`popen`, needs a Windows-vs-WSL shell decision
+   first).
 3. ✅ **Done 2026-10-24** — **FFI + first wrappers.** Marshalling both
    directions; `Total`, `Map`, `Select`, `Length`, `Sort`. See "FFI
    marshalling".
@@ -723,10 +760,10 @@ wrappers to primitive element types.
      strings are skipped; it matches names, so a local `table` is
      coloured too. No Node in WSL: `package_vsix.py` writes the `.vsix`
      zip and manifest itself.
-4. **Runtime gaps:** `Data.Buffer` (4 conformance tests; `ByteArray`
-   vs a packed array in the runtime — measure), processes (`system`,
-   `popen`; first decide whose shell: Windows or WSL), `json_001` speed
-   (a `DoublePow` fast path, or direct style).
+4. **Runtime gaps:** `Data.Buffer` — done 2026-11-01 (see "Buffers"
+   below); processes (`system`, `popen`; first decide whose shell:
+   Windows or WSL), `json_001` speed (a `DoublePow` fast path, or direct
+   style).
 5. **Wrapper draft generator:** given a WL function, read
    `SyntaxInformation`, `Options` and the documentation examples (see
    [docs/wrapper-mining.md](docs/wrapper-mining.md)), run the examples
