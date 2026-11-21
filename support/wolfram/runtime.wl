@@ -76,7 +76,8 @@ timeLimit[] := With[{t = Environment["WOLFDRIS_TIMEOUT"]},
 
 SetAttributes[runMain, HoldAll];
 runMain[main_] := CheckAbort[
-  TimeConstrained[main;, timeLimit[], crash["time limit exceeded"]],
+  TimeConstrained[main;, timeLimit[], killProcs[]; crash["time limit exceeded"]],
+  killProcs[];
   If[overflowed, crash["stack overflow (recursion too deep)"], crashRaw["aborted"]]];
 
 (* Library mode: running main registers the exports (Wolfram.Export). *)
@@ -664,6 +665,106 @@ writeBufferData[FileH[h_], Buf[s_], off_, n_, _] := (bufCheck[Length[s], off, n]
     h == 2, WriteString[Streams["stderr"], decodeUTF8[bytes]]; n,
     Head[fstream[h]] === OutputStream, BinaryWrite[fstream[h], bytes, "UnsignedInteger8"]; n,
     True, 0]]);
+
+(* ---- Processes (system, popen, popen2) ---- *)
+(* Commands run in the platform's shell, as C's system() does: cmd.exe on
+   Windows, /bin/sh elsewhere (Idris's escapeArg quotes for the OS that
+   prim__os reports). Given a list, RunProcess/StartProcess quote each
+   argument MSVCRT-style, so cmd would see \" for every "; the command
+   travels in an environment variable instead, which cmd expands and then
+   parses exactly as if it had been typed. Children start in the current
+   directory with the current environment (setEnv changes the kernel's). *)
+shellCall[cmd_] := If[$OperatingSystem === "Windows",
+  With[{env = Association[GetEnvironment[]]},
+    {{"cmd", "/c", "%WOLFDRIS_CMD%"}, Append[env, "WOLFDRIS_CMD" -> cmdExpand[cmd, env]]}],
+  {{"/bin/sh", "-c", cmd}, Association[GetEnvironment[]]}];
+(* cmd expands %VAR% only once, so a command that arrives in a variable
+   would keep its own %VAR%s: do that first pass here, by cmd's
+   command-line rules. A defined name (any case) is replaced; an undefined
+   one is left as written and scanning resumes at its closing %, which may
+   open the next name. %CD% and %ERRORLEVEL% are cmd's dynamic variables;
+   %DATE%, %TIME% and %RANDOM% are not supported. *)
+cmdExpand[cmd_, env_] := Module[{vars, chars = Characters[cmd], n, i = 1, j, out = {}, name},
+  vars = Join[KeyMap[ToUpperCase, env], <|"CD" -> Directory[], "ERRORLEVEL" -> "0"|>];
+  n = Length[chars];
+  While[i <= n,
+    If[chars[[i]] =!= "%", AppendTo[out, chars[[i]]]; i++; Continue[]];
+    j = FirstPosition[chars[[i + 1 ;;]], "%", {0}][[1]];
+    If[j == 0, out = Join[out, chars[[i ;;]]]; Break[]];
+    name = StringJoin[chars[[i + 1 ;; i + j - 1]]];
+    If[name =!= "" && KeyExistsQ[vars, ToUpperCase[name]],
+      AppendTo[out, vars[ToUpperCase[name]]]; i += j + 1,
+      out = Join[out, chars[[i ;; i + j - 1]]]; i += j]];
+  StringJoin[out]];
+
+(* system: the child's output goes to ours (wolframscript merges stderr
+   anyway); -1 if it can't start. The child gets no stdin: ours arrived up
+   front and was read by the runtime. *)
+system[cmd_, _] := With[{c = shellCall[cmd]},
+  With[{a = Quiet[RunProcess[c[[1]], All, ProcessEnvironment -> c[[2]], ProcessDirectory -> Directory[]]]},
+    If[!AssociationQ[a], -1,
+      WriteString[$Output, a["StandardOutput"]]; WriteString[$Output, a["StandardError"]];
+      a["ExitCode"]]]];
+
+(* Pipes: a process handle is an ordinary FileH[h] with proc[h] its
+   process. Reading side: fbytes[h] is all of the child's stdout, read on
+   first use, so the file readers work unchanged. Writing side: fstream[h]
+   is the child's stdin (an OutputStream), so writeLine and closeFile work
+   unchanged. ReadByteArray blocks forever on a process stream, even after
+   EOF; ReadString[..., EndOfFile] gives the raw bytes as characters. *)
+startedProcs = {};
+procStart[cmd_] := With[{c = shellCall[cmd]},
+  With[{p = Quiet[StartProcess[c[[1]], ProcessEnvironment -> c[[2]], ProcessDirectory -> Directory[]]]},
+    If[Head[p] === ProcessObject, AppendTo[startedProcs, p]]; p]];
+procOutBytes[p_] := Replace[Quiet[ReadString[ProcessConnection[p, "StandardOutput"], EndOfFile]],
+  {s_String :> ToCharacterCode[s], _ -> {}}];
+(* A text-mode pipe on Windows reads "\r\n" as "\n", as the C library does
+   for popen(cmd, "r") and popen2 (cmd ends its lines with "\r\n") *)
+textPipeBytes[p_] := With[{b = procOutBytes[p]},
+  If[$OperatingSystem === "Windows", SequenceReplace[b, {13, 10} -> 10], b]];
+procInClose[p_] := Quiet[Close[ProcessConnection[p, "StandardInput"]]];
+procWait[p_] := (While[ProcessStatus[p] === "Running", Pause[0.005]];
+  Replace[ProcessInformation[p, "ExitCode"], Except[_Integer] -> -1]);
+(* on a time limit or abort: don't leave children running *)
+killProcs[] := Scan[If[ProcessStatus[#] === "Running", Quiet[KillProcess[#]]] &, startedProcs];
+pipeReader[h_, p_, binary_] := (fbpos[h] = 0; fpos[h] = 1;
+  With[{k = h, q = p},
+    fbytes[k] := fbytes[k] = If[binary, procOutBytes[q], textPipeBytes[q]];
+    fbuf[k] := fbuf[k] = decodeUTF8[fbytes[k]]]);
+
+popen[cmd_, mode_, _] := Module[{p = procStart[cmd], h},
+  If[Head[p] =!= ProcessObject, setErrno[2]; nullPtr,
+    h = ++fileCount; proc[h] = p; fname[h] = cmd;
+    If[StringStartsQ[mode, "r"],
+      procInClose[p]; pipeReader[h, p, StringContainsQ[mode, "b"]]; procMode[h] = "r",
+      fstream[h] = ProcessConnection[p, "StandardInput"]; procMode[h] = "w"];
+    FileH[h]]];
+(* Close the child's stdin, drain its stdout (a "w" pipe's output is shown
+   now: C would have streamed it), wait, give the exit code. *)
+pclose[FileH[h_], _] := With[{p = proc[h]},
+  If[Head[p] =!= ProcessObject, -1,
+    procInClose[p];
+    If[procMode[h] === "w", WriteString[$Output, decodeUTF8[procOutBytes[p]]], fbytes[h]];
+    procWait[p]]];
+
+(* popen2: an input and an output handle over one process. The handler is
+   NULL, so popen2Wait waits by pid. *)
+popen2[cmd_, _] := Module[{p = procStart[cmd], pid, hin, hout},
+  If[Head[p] =!= ProcessObject, setErrno[2]; nullPtr,
+    pid = Replace[p, ProcessObject[a_Association] :> Lookup[a, "PID", 0]];
+    hin = ++fileCount; proc[hin] = p; procMode[hin] = "w";
+    fstream[hin] = ProcessConnection[p, "StandardInput"];
+    hout = ++fileCount; proc[hout] = p; procMode[hout] = "r"; pipeReader[hout, p, False];
+    procByPid[pid] = {p, hout};
+    Popen2H[pid, FileH[hin], FileH[hout]]]];
+popen2ChildPid[Popen2H[pid_, _, _], _] := pid;
+popen2ChildHandler[_, _] := nullPtr;
+popen2FileIn[Popen2H[_, i_, _], _] := i;
+popen2FileOut[Popen2H[_, _, o_], _] := o;
+popen2WaitByPid[pid_, _] := Replace[procByPid[pid], {
+  {p_, hout_} :> (procInClose[p]; fbytes[hout]; procWait[p]),
+  _ -> -1}];
+popen2WaitByHandler[_, _] := -1;
 
 osName[] := Switch[$OperatingSystem, "Windows", "windows", "MacOSX", "darwin", _, "unix"];
 

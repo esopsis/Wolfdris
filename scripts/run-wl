@@ -14,10 +14,14 @@ esac
 export WOLFDRIS_ARGS=$(printf '%s\0' "$@" | base64 -w0)
 [ $# -eq 0 ] && WOLFDRIS_ARGS=-
 export WSLENV="WOLFDRIS_ARGS:WOLFDRIS_TIMEOUT:WOLFDRIS_DEBUG${WSLENV:+:$WSLENV}"
+# wolframscript on Windows writes every "\n" as "\r\n"; drop the "\r" it
+# added, so output is what the program printed (a program's own "\r\n"
+# still comes out as "\r\n"). The exit code is wolframscript's.
 if [ -n "${WOLFDRIS_TIMEOUT:-}" ]; then
   # The runtime enforces WOLFDRIS_TIMEOUT itself; this outer timeout is only
   # a backstop (killing wolframscript from WSL can leave the kernel running).
-  exec timeout -k 10 "$((WOLFDRIS_TIMEOUT + 60))" "$WS" -file "$path"
+  timeout -k 10 "$((WOLFDRIS_TIMEOUT + 60))" "$WS" -file "$path" | sed -u 's/\r$//'
 else
-  exec "$WS" -file "$path"
+  "$WS" -file "$path" | sed -u 's/\r$//'
 fi
+exit "${PIPESTATUS[0]}"

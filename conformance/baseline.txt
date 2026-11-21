@@ -1,7 +1,4 @@
 # Idris 2 tests expected to FAIL under wolfram (scripts/conformance.sh compares against this).
-# 2026-11-01: 103/108 pass (Data.Buffer done). Buckets in docs/conformance.md.
-allbackends/popen2
-base/system_file_popen
-base/system_run
+# 2026-11-21: 106/108 pass (processes done). Buckets in docs/conformance.md.
 contrib/json_001
 idris2/misc/golden001

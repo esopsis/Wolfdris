@@ -1,0 +1,20 @@
+before system
+from system
+system exit: 0
+17
+1
+("Hello, world", 0)
+("a&b|c", 0)
+("", 17)
+first: one; rest: ["two", "three"]
+0
+apple
+fig
+pear
+0
+True
+round trip
+4
+"seen"
+(True, True)
+done

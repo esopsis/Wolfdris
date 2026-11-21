@@ -35,11 +35,16 @@ newly failing is a regression.
 - Each program run is capped by `WOLFDRIS_TIMEOUT` (300 s; the Idris
   runner has none, and one hang blocked a whole run for 90 minutes).
 
-## Status (2026-11-01, after Data.Buffer)
+## Status (2026-11-21, after processes)
 
-**103 / 108 pass**, no regressions. History: 77 / 123 (first baseline),
+**106 / 108 pass**, no regressions. History: 77 / 123 (first baseline),
 96 / 108 (2026-10-22, first fix round), 97 / 108 (2026-10-24, step 4),
-99 / 108 (2026-10-30, op-table dispatch fix).
+99 / 108 (2026-10-30, op-table dispatch fix), 103 / 108 (2026-11-01,
+Data.Buffer).
+
+Processes (CLAUDE.md "Processes": `system`, `popen`, `popen2` in
+cmd.exe, as C's `system()` does on Windows) fixed `base/system_run`,
+`base/system_file_popen` and `allbackends/popen2`.
 
 `Data.Buffer` (CLAUDE.md "Buffers") fixed `chez/buffer001`,
 `chez/chez004`, `base/system_file_copyFile` and
@@ -59,12 +64,12 @@ Step 4 (CPS + closure conversion) removed the recursion-depth failures:
 `contrib/perf001` now passes; the other three no longer overflow but are
 too slow for the 300 s per-program limit.
 
-### Remaining failures (5), by bucket
+### Remaining failures (2), by bucket
 
 | Bucket | Tests | What it needs |
 |---|---|---|
 | Too slow (300 s limit) | `contrib/json_001` (`[0 .. 55295]` chars, each round-tripped through JSON) | General codegen speed. `chez/newints` and `prelude/bind001` left this bucket with the op-table dispatch fix (2026-10-30). Older notes: Measured 2026-10-24 (CLAUDE.md "Speed"): linear, per-call overhead plus ~14 s kernel start. After the Int-wrap fix and inlined primitives, estimated full runs: newints ~340 s, json_001 ~530 s; `prelude/bind001` (12.5M list cells) is borderline: 290–330 s against the 300 s limit, so it passes on some runs (kept in the baseline). Next lever: direct style for non-recursive leaf functions (deferred, with readable mode). Was the recursion bucket before step 4. |
-| Processes | `base/system_run`, `base/system_file_popen`, `allbackends/popen2`, `idris2/misc/golden001` (its runner calls `system`) | `system`/`popen`/`popen2`. Design question first: the kernel runs on Windows, the user's shell is WSL — whose shell should `system "echo hi"` use? |
+| Concurrency | `idris2/misc/golden001` | Its test runner (`Test.Golden`, from Idris's `test` package) uses `System.Concurrency` channels, which we don't support, so the runner never compiles. Not a process test in practice. |
 
 ### Excluded on purpose
 

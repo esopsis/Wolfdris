@@ -537,6 +537,50 @@ little-endian, **`Int` is 64-bit** (the Node backend uses 32),
   text and buffer reads on one handle don't share a position (chez shares
   one `FILE*`; nothing in base mixes them).
 
+### Processes (2026-11-21)
+
+`system`, `run`, `popen`/`pclose`, `popen2`/`popen2Wait` (runtime
+"Processes", `Foreign.idr`). Test: `tests/processes` (golden: cmd
+commands, so not comparable with chez on Linux).
+- **Shell, decided with the user: the platform's, as C's `system()`** —
+  `cmd.exe /c` on Windows, `/bin/sh -c` elsewhere. Consistent with "the
+  program runs on Windows", and required anyway: Idris's
+  `escapeArg`/`escapeCmd` quote for the OS `isWindows` reports (`^`
+  escapes), and tests branch on it. A WSL-shell override was considered
+  and dropped for that reason.
+- **WL quotes list arguments MSVCRT-style** (`cmd /c` then sees `\"` for
+  every `"`), and a single string is a program name. So the command
+  travels in an environment variable: `{"cmd", "/c", "%WOLFDRIS_CMD%"}`,
+  which cmd expands and parses as if typed (quotes, `^`, pipes, `&&`,
+  exit codes checked against real cmd). **cmd expands `%VAR%` only
+  once**, so the runtime does that first pass itself (`cmdExpand`, cmd's
+  command-line rules: defined names any case, undefined ones left as
+  written, `%CD%`/`%ERRORLEVEL%`; checked against real cmd on edge cases
+  like `%nope%foo%` → `%nopebar`). `%DATE%`, `%TIME%`, `%RANDOM%` are not
+  supported.
+- **`ReadByteArray` blocks forever on a process's stdout, even after
+  EOF**; `ReadString[…, EndOfFile]` returns the raw bytes as characters.
+  The child's stdin connection is an `OutputStream`, so a write pipe is
+  just `fstream[h]` and `writeLine`/`closeFile` work unchanged; a read
+  pipe defines `fbytes[h]` lazily (all of stdout), so the file readers
+  work unchanged. PID: `p /. ProcessObject[a_] :> a["PID"]`.
+- **Text-mode pipes translate `\r\n` → `\n` on Windows**, as the C
+  library does for `popen(cmd, "r")` and popen2 (cmd ends lines with
+  `\r\n`); `"rb"` stays raw.
+- **`scripts/run-wl` strips the `\r` wolframscript adds before each
+  `\n`** (`sed -u 's/\r$//'`, exit code via `PIPESTATUS`), so output is
+  what the program printed; a program's own `\r\n` survives. Needed for
+  test scripts that post-process output with `sed '…$'`.
+- `runMain` kills processes it started on a time limit or abort.
+- Limits (documented, not fixed): a `"w"` pipe's output is shown at
+  `pclose` (C streams it); children get no stdin (ours was read up
+  front); cmd prints non-ASCII in the OEM code page.
+- **`idris2/misc/golden001` is not a process test in practice**: its
+  runner (`Test.Golden`, from Idris's `test` package) uses
+  `System.Concurrency` channels, which we don't support (the runner
+  never compiles; the driver exits 0 anyway). Stays in the baseline with
+  concurrency.
+
 ### Speed (2026-10-24)
 
 Measured on the three "too slow" conformance tests (scaled-down copies,
@@ -682,9 +726,8 @@ wrappers to primitive element types.
    stdin, IORefs/arrays done; 8/8 differential tests pass.
    **Conformance 2026-10-22:** Idris's own test suite runs against us
    (`scripts/conformance.sh`, [docs/conformance.md](docs/conformance.md)):
-   **96/108 pass**; after step 4: **97/108**; after the speed work: **97–98/108**; after the op-table dispatch fix (2026-10-30): **99/108** (newints, bind001 now in time); after Data.Buffer (2026-11-01): **103/108**. Remaining buckets: speed (json_001),
-   processes (`system`/`popen`, needs a Windows-vs-WSL shell decision
-   first).
+   **96/108 pass**; after step 4: **97/108**; after the speed work: **97–98/108**; after the op-table dispatch fix (2026-10-30): **99/108** (newints, bind001 now in time); after Data.Buffer (2026-11-01): **103/108**; after processes (2026-11-21): **106/108**. Remaining: speed (json_001),
+   concurrency (golden001's test runner).
 3. ✅ **Done 2026-10-24** — **FFI + first wrappers.** Marshalling both
    directions; `Total`, `Map`, `Select`, `Length`, `Sort`. See "FFI
    marshalling".
@@ -760,10 +803,9 @@ wrappers to primitive element types.
      strings are skipped; it matches names, so a local `table` is
      coloured too. No Node in WSL: `package_vsix.py` writes the `.vsix`
      zip and manifest itself.
-4. **Runtime gaps:** `Data.Buffer` — done 2026-11-01 (see "Buffers"
-   below); processes (`system`, `popen`; first decide whose shell:
-   Windows or WSL), `json_001` speed (a `DoublePow` fast path, or direct
-   style).
+4. **Runtime gaps:** `Data.Buffer` — done 2026-11-01 (see "Buffers");
+   processes — done 2026-11-21 (see "Processes"); left: `json_001` speed
+   (a `DoublePow` fast path, or direct style), concurrency (golden001).
 5. **Wrapper draft generator:** given a WL function, read
    `SyntaxInformation`, `Options` and the documentation examples (see
    [docs/wrapper-mining.md](docs/wrapper-mining.md)), run the examples
