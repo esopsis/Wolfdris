@@ -180,7 +180,8 @@ Developed and tested on **Windows 11 with WSL 2 (Ubuntu)**:
 - **Idris 2 v0.8.0** with its compiler API, built from source by
   `scripts/build-idris.sh` (needs `chezscheme build-essential git libgmp-dev`).
 
-Running a compiled program only needs Wolfram — no Idris.
+Running a compiled program only needs Wolfram — no Idris. Full setup,
+editor included: [docs/new-machine.md](docs/new-machine.md).
 
 ## Quick start
 
@@ -319,7 +320,7 @@ lib/                   the wrapper library (package "wolfram")
 tests/                 differential, golden and paclet tests
 conformance/           runner for Idris 2's own test suite
 scripts/               build, test, paclet, profiling and watchdog scripts
-docs/                  reference notes (Idris backend API, conformance, wrapper mining)
+docs/                  reference notes (setup, Idris backend API, conformance, wrapper mining)
 CLAUDE.md              the design log
 ```
 
