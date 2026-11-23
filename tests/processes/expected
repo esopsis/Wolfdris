@@ -2,7 +2,7 @@ before system
 from system
 system exit: 0
 17
-1
+True
 ("Hello, world", 0)
 ("a&b|c", 0)
 ("", 17)

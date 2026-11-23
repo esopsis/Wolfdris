@@ -699,10 +699,11 @@ wrappers to primitive element types.
 - **No signed zero.** WL has no `-0.0` (`Sign[-0.]` is `0`). Accepted
   divergence from IEEE.
 - **No interactive stdin** under `wolframscript -file` (see stdin above).
-- **The program runs on Windows, not in WSL.** `currentDir` is a Windows
-  path, `prim__os` is `"windows"`, processor count is Windows', WSL
-  environment variables aren't visible, and the kernel's stderr is merged
-  into stdout.
+- **On the Windows machine, the program runs on Windows, not in WSL.**
+  `currentDir` is a Windows path, `prim__os` is `"windows"`, processor
+  count is Windows', WSL environment variables aren't visible, and the
+  kernel's stderr is merged into stdout. None of this applies on native
+  Linux, where `prim__os` is `"unix"` (see Toolchain → Linux).
 - **Transcendental functions use WL's implementations**, chez uses C libm;
   they agreed on everything tested, but last-ulp differences are possible.
 - **Slow.** Generated code will be far slower than chez — WL function-call
@@ -726,7 +727,8 @@ wrappers to primitive element types.
    stdin, IORefs/arrays done; 8/8 differential tests pass.
    **Conformance 2026-10-22:** Idris's own test suite runs against us
    (`scripts/conformance.sh`, [docs/conformance.md](docs/conformance.md)):
-   **96/108 pass**; after step 4: **97/108**; after the speed work: **97–98/108**; after the op-table dispatch fix (2026-10-30): **99/108** (newints, bind001 now in time); after Data.Buffer (2026-11-01): **103/108**; after processes (2026-11-21): **106/108**. Remaining: speed (json_001),
+   **96/108 pass**; after step 4: **97/108**; after the speed work: **97–98/108**; after the op-table dispatch fix (2026-10-30): **99/108** (newints, bind001 now in time); after Data.Buffer (2026-11-01): **103/108**; after processes (2026-11-21): **106/108**, the same 106/108 on native
+   Linux (2026-11-23, no regressions). Remaining: speed (json_001),
    concurrency (golden001's test runner).
 3. ✅ **Done 2026-10-24** — **FFI + first wrappers.** Marshalling both
    directions; `Total`, `Map`, `Select`, `Length`, `Sort`. See "FFI
@@ -828,8 +830,16 @@ Choices put to the user, not yet decided:
   operations yield, interaction with `runMain`'s time limit and with
   paclet calls).
 - **Wrapper draft generator** (item 5 below).
-- `json_001` speed needs direct style for leaf functions, deferred with
-  readable output; a `DoublePow` fast path alone won't be enough.
+- `json_001` speed — **re-measured on native Linux 2026-11-23: it
+  completes in 346 s with correct output**, so it fails only our own
+  300 s `WOLFDRIS_TIMEOUT`, and by ~15% rather than the ~77% the Windows
+  estimate (~530 s) implied. The earlier "a `DoublePow` fast path alone
+  won't be enough" was reasoning about a ~230 s gap; the gap here is
+  ~46 s, so a modest optimisation could close it, and direct style is no
+  longer the only route. Note the cap is ours, chosen as a runaway guard
+  (the Idris runner has none) — not an Idris requirement — so what the
+  300 s is meant to mean is itself the open question. Decide before
+  optimising.
 
 Smaller, noted: notebook exports of ODE solutions (`InterpolatingFunction`
 back to WL), installable `.paclet` archives and Linux/macOS support (for
@@ -1100,6 +1110,48 @@ Windows host, everything Idris runs in **WSL 2 (Ubuntu 26.04)**:
   breaks easily. Write a script file and run
   `wsl.exe -d Ubuntu -- bash /mnt/c/.../script.sh`; set `$env:WSL_UTF8='1'`
   so `wsl.exe` output isn't UTF-16.
+
+### Linux (second machine, verified 2026-11-23)
+
+Also builds and runs on **native Linux** (Linux Mint 22.3 / Ubuntu 24.04
+base, native WL 15.0.1) — no WSL, no Windows. 20/20 differential tests and
+106/108 conformance, the same tests failing as on Windows. Differences:
+
+- **The runtime needed no changes.** It already branched on
+  `$OperatingSystem`: `shellCall` uses `/bin/sh -c`, `osName[]` gives
+  `"unix"`. Checked identical to Windows: stdin arrives in
+  `$ScriptInputString` and not as a stream (`OpenRead["stdin"]` still
+  fails), and **still as raw UTF-8 bytes, one per character**, so
+  `decodeUTF8` is unchanged; `wolframscript` still drops script arguments
+  starting with `-`, so `WOLFDRIS_ARGS` is still needed.
+- **`prim__os` is `"unix"`**, so the Windows limits above don't apply.
+- **`WOLFRAMSCRIPT` auto-detects**: `scripts/run-wl` and `scripts/test.sh`
+  default to a `wolframscript` on `PATH`, else the Windows install.
+  `run-wl` already skipped `wslpath` for a runner not ending in `.exe`.
+- **`tests/processes` is OS-aware** instead of cmd-only: the null device,
+  reading an environment variable and printing the working directory
+  branch on `isWindows`, and the not-found exit code is only checked for
+  being nonzero (cmd gives 1, sh 127). One `expected` serves both
+  platforms, so the test now covers Linux *and* Windows.
+- **`scripts/paclet.sh` and `scripts/profile.sh` had been committed
+  without the executable bit** (mode 100644). On `/mnt/c` this never
+  showed: WSL's DrvFs reports every file as executable. On a Linux
+  filesystem the paclet tests failed with "Permission denied". Fixed with
+  `git update-index --chmod=+x`; check the mode when adding a script.
+- **`scripts/watch.sh` needs no change.** Its `powershell.exe` probe for
+  Wolfram-kernel CPU is inert here, but `groupCpu`'s `ps -g` selects by
+  *session*, and the kernel runs in the same session as the test script
+  (its own process group: `wolframscript` → `WolframKernel`), so its CPU
+  is already counted. On Windows the kernel is outside the Linux process
+  tree, which is why the probe exists.
+- Chez Scheme **9.5.8** (Ubuntu's) bootstraps v0.8.0 fine; Idris's
+  `10.0.0 or greater` requirement is macOS/Apple Silicon only.
+  `libgmp-dev` puts the header at
+  `/usr/include/x86_64-linux-gnu/gmp.h`, not `/usr/include/gmp.h`.
+- **Much faster**: the kernel starts in **3.55 s** against ~14 s for
+  Windows `wolframscript.exe` from WSL, and every program run pays it.
+  Full differential suite 263 s (was ~13 min), conformance 1020 s (was
+  ~55 min).
 
 ## Distribution
 

@@ -2,7 +2,10 @@
 # Run a generated .wl file: run-wl FILE.wl [args...]
 # Windows wolframscript.exe (used from WSL) needs a Windows path.
 # WOLFDRIS_TIMEOUT (seconds), if set, kills runs that take longer.
-WS=${WOLFRAMSCRIPT:-"/mnt/c/Program Files/Wolfram Research/WolframScript/wolframscript.exe"}
+# A native wolframscript on PATH (Linux, macOS) if there is one, else the
+# Windows install, used from WSL. Override with WOLFRAMSCRIPT.
+WS=${WOLFRAMSCRIPT:-$(command -v wolframscript ||
+  echo "/mnt/c/Program Files/Wolfram Research/WolframScript/wolframscript.exe")}
 file=$1; shift
 case "$WS" in
   *.exe) path=$(wslpath -w "$(realpath "$file")") ;;

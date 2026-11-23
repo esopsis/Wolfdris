@@ -2,7 +2,11 @@
 
 Everything needed is in the repository or built from pinned sources; nothing
 has to be copied from the old machine. Times are from the development
-machine (Windows 11, WSL 2 Ubuntu 26.04, WL 15.1).
+machine (Windows 11, WSL 2 Ubuntu 26.04, WL 15.1); a native Linux machine
+is roughly 3x faster at anything that starts a kernel.
+
+**On native Linux, skip to "Native Linux" below** — sections 1 and 2 are the
+Windows + WSL route.
 
 ## 1. Windows side
 
@@ -42,8 +46,35 @@ scripts/watch.sh --stall 400 -- scripts/conformance.sh     # ~55 min, expect 106
 ```
 
 `conformance.sh` ends by comparing with `conformance/baseline.txt`: it must
-report no regressions. `tests/processes` uses cmd.exe commands, so it only
-passes where the kernel runs on Windows.
+report no regressions.
+
+## Native Linux
+
+No WSL and no Windows: install Wolfram for Linux (so `wolframscript` is on
+`PATH`), then
+
+```bash
+sudo apt install chezscheme build-essential git libgmp-dev python3
+cd /path/to/Wolfdris
+scripts/build-idris.sh && scripts/build.sh
+echo 'export PATH="$HOME/.idris2/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
+scripts/test.sh                    # 20 tests, ~4 min; expect 20/20
+scripts/watch.sh --stall 400 -- scripts/conformance.sh   # ~17 min, 106/108
+```
+
+The scripts find a native `wolframscript` on `PATH` by themselves; set
+`WOLFRAMSCRIPT` only for an install that isn't on it. Verified 2026-11-23 on
+Linux Mint 22.3 (Ubuntu 24.04 base) with WL 15.0.1: same results as Windows.
+Notes:
+
+- Ubuntu's **Chez Scheme 9.5.8** bootstraps Idris v0.8.0 fine; the
+  `10.0.0 or greater` requirement in Idris's `INSTALL.md` is specific to
+  macOS on Apple Silicon.
+- `libgmp-dev` installs the header as
+  `/usr/include/x86_64-linux-gnu/gmp.h`; `/usr/include/gmp.h` does not
+  exist, so don't check for it.
+- `prim__os` is `"unix"` here, so a compiled program sees Linux paths and
+  the Linux shell rather than Windows ones.
 
 ## 4. Editor (optional)
 

@@ -10,7 +10,10 @@
 set -uo pipefail
 export PATH="$HOME/.idris2/bin:$PATH"
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-WS=${WOLFRAMSCRIPT:-"/mnt/c/Program Files/Wolfram Research/WolframScript/wolframscript.exe"}
+# A native wolframscript on PATH (Linux, macOS) if there is one, else the
+# Windows install, used from WSL. Override with WOLFRAMSCRIPT.
+WS=${WOLFRAMSCRIPT:-$(command -v wolframscript ||
+  echo "/mnt/c/Program Files/Wolfram Research/WolframScript/wolframscript.exe")}
 
 if [ $# -gt 0 ]; then names=("$@"); else
   names=(); for d in "$repo"/tests/*/; do names+=("$(basename "$d")"); done

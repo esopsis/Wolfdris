@@ -4,12 +4,17 @@ import Data.String
 import System
 import System.Directory
 import System.File
+import System.Info
 
--- Processes in the platform's shell (cmd.exe here, as for chez on
--- Windows): system, run, popen both ways, popen2, and a child seeing the
--- program's environment and current directory.
--- Golden test: the commands are cmd's, so the output differs from chez on
--- Linux.
+-- Processes in the platform's shell: system, run, popen both ways,
+-- popen2, and a child seeing the program's environment and current
+-- directory.
+-- The three places where cmd and sh differ -- the null device, reading an
+-- environment variable, and printing the working directory -- branch on
+-- isWindows, and the not-found exit code is only checked for being nonzero
+-- (cmd gives 1, sh 127). So one expected output serves both platforms.
+-- Golden test: on Windows the program runs there while chez runs in WSL,
+-- so the two shells would differ; on Linux both are /bin/sh.
 
 main : IO ()
 main = do
@@ -17,7 +22,10 @@ main = do
   code <- System.system "echo from system"
   putStrLn $ "system exit: " ++ show code
   printLn !(System.system "exit 17")
-  printLn !(System.system "nosuchcommandxyz >nul 2>nul")
+  -- cmd gives 1 and sh 127, so only "it failed" is portable
+  let devNull = if isWindows then "nul" else "/dev/null"
+  printLn (!(System.system ("nosuchcommandxyz >" ++ devNull
+                             ++ " 2>" ++ devNull)) /= 0)
 
   (out, c) <- System.run ("echo " ++ escapeArg "Hello, world")
   printLn (trim out, c)
@@ -54,7 +62,8 @@ main = do
 
   -- the child sees our environment and current directory
   ignore $ setEnv "WOLFDRIS_TEST_VAR" "seen" True
-  (v, _) <- System.run "echo %WOLFDRIS_TEST_VAR%"
+  (v, _) <- System.run (if isWindows then "echo %WOLFDRIS_TEST_VAR%"
+                                     else "echo $WOLFDRIS_TEST_VAR")
   printLn (trim v)
   Just here <- currentDir
     | Nothing => putStrLn "no current directory"
@@ -62,7 +71,8 @@ main = do
     | False => putStrLn "can't change directory"
   Just there <- currentDir
     | Nothing => putStrLn "no current directory"
-  (d, _) <- System.run "cd"
+  -- cmd's "cd" prints the directory; sh needs "pwd"
+  (d, _) <- System.run (if isWindows then "cd" else "pwd")
   printLn (trim d == there, there /= here)
   ignore $ changeDir here
   putStrLn "done"
