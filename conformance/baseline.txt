@@ -3,7 +3,9 @@
 # Buckets in docs/conformance.md.
 #
 # prelude/bind001 is deliberately NOT listed, though it currently fails on
-# the Linux machine: see "A performance cliff in bind001" in CLAUDE.md. It
-# is NOT caused by the concurrency work (same bytes, verified three ways),
-# and listing it would hide a future real regression in that test.
+# the Linux machine. The cause is a sporadic Wolfram Language stall when
+# walking deep nested expressions -- a WL behaviour, not ours, with a
+# pure-WL reproduction in docs/repro-walk-stall.wl. See "A sporadic stall
+# walking deep expressions" in CLAUDE.md. Listing it here would hide a
+# future real regression in that test, so it stays out.
 contrib/json_001

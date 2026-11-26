@@ -451,11 +451,10 @@ kernel-internal event (not identified; it happened at random, and after
 a `Pause`), every access to the variable re-evaluates the whole remaining
 list. Keeping the list inside `Hold` (`h = Extract[h, {1, 3}, Hold]`)
 never stalled (0.25 s per 100,000). `conToList` (also used by `pack` /
-`concat`) now walks that way. **Checked in the speed step:**
-generated-code-style walks (pattern-substituted argument, `Switch[s[[1]],
-…]` tail call, also from a long-lived global) never stalled in 32 runs,
-and the slow conformance tests scale linearly, so this is not what makes
-them slow. The trigger is still unknown.
+`concat`) now walks that way. ~~Checked in the speed step: generated-code-style walks never stalled in
+32 runs~~ — **falsified 2026-11-26**: they do stall, roughly one attempt
+in six, and it is reproducible in pure WL with no Idris involved. See
+"A sporadic stall walking deep expressions".
 
 **Differential equations (step 5, fourth program, 2026-10-30).**
 `Wolfram.ODE`, `tests/ode` (golden, also the demo: pendulum, predator–prey,
@@ -725,44 +724,48 @@ number is larger than the number of tests run.
   function returns are discarded** (decided with the user) — consistent
   with main returning ending a program.
 
-### A performance cliff in bind001 (open, 2026-11-26)
+### A sporadic stall walking deep expressions (2026-11-26)
 
-`prelude/bind001` passed on Linux on 2026-11-23 (12.5M `Con` cells, under
-the 300 s cap, part of the 106/108). On 2026-11-26 it cannot finish in
-1200 s. **Not caused by the concurrency work** — established three ways,
-each a single-variable test:
-- its generated program contains **no `step` call** (the `UsesThreads`
-  gate works: it uses no concurrency);
-- compiled against **main's runtime** with the current compiler: equally
-  slow (1206 s vs 1207 s), program sections byte-identical;
-- compiled with **main's compiler** (worktree at `f5e1c49`): program
-  section **identical** to the current compiler's.
+**This is a Wolfram Language behaviour, not ours, and there is now a
+pure-WL reproduction: [docs/repro-walk-stall.wl](docs/repro-walk-stall.wl)**
+(no Idris, no packages, no runtime). It is the same pathology recorded
+under "Data" as happening "at random" — now pinned down far enough to
+report, though the trigger is still unidentified.
 
-So the same bytes run ~6x slower than three days ago. Also ruled out:
-- the kernel itself (a bare tail call measured **471 ns**, *faster* than
-  the 692 ns measured earlier the same day);
-- memory (kernel RSS ~350 MB, `si`/`so` zero, 4.2 GiB free, 81% idle CPU);
-- CPU contention (measured while the machine was idle);
-- the `WolframScript.conf` repair (equally slow with the file removed).
+**What it is.** Walking a long chain of inert nested expressions
+(`Con[1, v, rest]`, built by tail recursion) costs ~1.3 µs/cell. Sporadically
+one walk instead runs ~100x slower or does not finish, while an identical
+walk moments later in the same kernel is fast again. Observed in roughly a
+sixth of attempts (about 9 stalls in ~55 walks, WL 15.0.1, Linux).
 
-**The shape is a cliff, not a gradient** — scaled-down copies, time net of
-the ~3.5 s kernel start:
+**What it is not** — each ruled out by measurement:
+| Hypothesis | Verdict |
+|---|---|
+| Size threshold | No. 600k stalled while 1M was fast in the same run; 450k/500k/550k all fine |
+| The binding form | No. At 75k, `Function` and `With` stalled while `Block` was fast; at 300k, `Module` and `Block` stalled while `Function` and `With` were fast |
+| `With`/`Function` substituting a big value | No. Substitution alone is free (0 s); `Clo`, `SetDelayed` and lifted-definition calls are all ~1.3 µs/cell |
+| Allocation churn | No. Discarding 0–4 extra chains first: only round 3 stalled, memory flat at 132 MB |
+| A cold or dirty kernel | Neither. 6/6 fresh kernels fast for a single walk; stalls appear once a kernel has done several walks |
+| Building the structure | No. Building is linear and fast at every size (~0.7 µs/cell) |
 
-| n | `Con` cells | time |
-|---|---|---|
-| 150 | 11 325 | ~1.9 s |
-| 300 | 45 150 | ~2.1 s |
-| 600 | 180 300 | ~4.0 s |
-| **800** | **320 400** | **> 150 s** |
-| 1000 | 500 500 | > 150 s |
-| 1250 | 781 875 | > 300 s |
-
-Something changes between ~180k and ~320k cells. A sharp, reproducible
-threshold with small RSS suggests a WL evaluator or GC behaviour rather
-than our code, and it may be related to the unexplained quadratic
-list-walk recorded under "Data" — whose trigger is also still unknown.
-Worth its own session: bisect with a pure-WL program that builds the same
-`Con` chain, so Idris and the codegen are out of the picture entirely.
+**Consequences for us.**
+- `prelude/bind001` (12.5M `Con` cells) is the test that exposes it: it
+  passed on 2026-11-23 and since 2026-11-26 cannot finish in 1200 s. With
+  that many walk steps, hitting at least one stall is close to certain, so
+  it will keep failing until WL changes. It stays **out of
+  `conformance/baseline.txt`** so a future real regression there is not
+  hidden.
+- Not caused by the concurrency step, established three ways: its generated
+  program emits **no `step` call**, main's runtime is equally slow
+  (1206 s vs 1207 s), and main's compiler emits a **byte-identical**
+  program (worktree at `f5e1c49`).
+- **`conToList`'s `Hold` walk is not a known cure.** The earlier note that
+  generated-code-style walks "never stalled in 32 runs" is **falsified**: a
+  plain `len[chain, 0]` through a symbol stalled here, and the `Hold` form
+  was merely fast on the attempts that didn't stall.
+- No reliable workaround, because there is no identified trigger.
+  `ClearSystemCache[]` and `Share[]` were tried but not on a stalled walk,
+  so they are untested rather than ruled out.
 
 ### Speed (2026-10-24)
 
@@ -913,8 +916,8 @@ wrappers to primitive element types.
    **96/108 pass**; after step 4: **97/108**; after the speed work: **97–98/108**; after the op-table dispatch fix (2026-10-30): **99/108** (newints, bind001 now in time); after Data.Buffer (2026-11-01): **103/108**; after processes (2026-11-21): **106/108**, the same 106/108 on native
    Linux (2026-11-23, no regressions); **107/108 after concurrency
    (2026-11-25)**, `golden001` passing. Remaining: speed (json_001).
-   `prelude/bind001` currently fails on the Linux machine — see "A
-   performance cliff in bind001" below; not caused by the concurrency work.
+   `prelude/bind001` currently fails on the Linux machine — see "A sporadic
+   stall walking deep expressions" below; a WL behaviour, not ours.
 3. ✅ **Done 2026-10-24** — **FFI + first wrappers.** Marshalling both
    directions; `Total`, `Map`, `Select`, `Length`, `Sort`. See "FFI
    marshalling".
