@@ -14,6 +14,7 @@ import Libraries.Utils.Path
 import System
 import System.File.Permissions
 import Wolfdris.Emit
+import Wolfdris.Foreign
 
 %default covering
 
@@ -57,6 +58,11 @@ compileToWL c tm
          fr <- newRef Fresh 0
          lifted <- newRef LiftedDefs []
          scope <- newRef InScope []
+         -- A foreign definition is only here if it is reachable, so a
+         -- concurrency foreign among them means the program really uses
+         -- threads. Programs that don't pay nothing for them.
+         uth <- newRef UsesThreads
+                  (any (isConcurrencyForeign . fst) (namedDefs cdata))
          runtime <- readDataFile "wolfram/runtime.wl"
          defs <- traverse emitDef (namedDefs cdata)
          mainWL <- emitMain (maybe "runMain" (const "runLibrary") (package mode))

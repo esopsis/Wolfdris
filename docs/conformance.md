@@ -64,12 +64,12 @@ Step 4 (CPS + closure conversion) removed the recursion-depth failures:
 `contrib/perf001` now passes; the other three no longer overflow but are
 too slow for the 300 s per-program limit.
 
-### Remaining failures (2), by bucket
+### Remaining failures (1), by bucket
 
 | Bucket | Tests | What it needs |
 |---|---|---|
 | Too slow (300 s limit) | `contrib/json_001` (`[0 .. 55295]` chars, each round-tripped through JSON) | **Measured 2026-11-23 on native Linux: 346 s and correct output**, i.e. ~15% over our own cap, not the ~77% the ~530 s Windows estimate implied; run it with `WOLFDRIS_TIMEOUT=900` to reproduce. General codegen speed. `chez/newints` and `prelude/bind001` left this bucket with the op-table dispatch fix (2026-10-30). Older notes: Measured 2026-10-24 (CLAUDE.md "Speed"): linear, per-call overhead plus ~14 s kernel start. After the Int-wrap fix and inlined primitives, estimated full runs: newints ~340 s, json_001 ~530 s; `prelude/bind001` (12.5M list cells) is borderline: 290–330 s against the 300 s limit, so it passes on some runs (kept in the baseline). Next lever: direct style for non-recursive leaf functions (deferred, with readable mode). Was the recursion bucket before step 4. |
-| Concurrency | `idris2/misc/golden001` | Its test runner (`Test.Golden`, from Idris's `test` package) uses `System.Concurrency` channels, which we don't support, so the runner never compiles. Not a process test in practice. |
+| ~~Concurrency~~ | ~~`idris2/misc/golden001`~~ | **Passes since 2026-11-25** (CLAUDE.md "Concurrency"): green threads in the runtime. Its runner (`Test.Golden`) needs only `fork`, `makeChannel`, `channelGet` and `channelPut`, with `threads = 1`. Making it get that far also exposed a bug in `scripts/conformance.sh`, which was deleting the test's nested case `000-hello` during pruning. |
 
 ### Excluded on purpose
 

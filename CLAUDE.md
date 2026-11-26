@@ -581,6 +581,189 @@ commands, so not comparable with chez on Linux).
   never compiles; the driver exits 0 anyway). Stays in the baseline with
   concurrency.
 
+### Concurrency (2026-11-25)
+
+`System.Concurrency` plus `Prelude.fork`/`threadWait`: all 23 primitives,
+as **green threads** in one kernel (runtime "Concurrency", `Foreign.idr`,
+two hooks in `Emit.idr`). Tests: `tests/concurrency` (differential — chez
+here has threads, `(threaded?)` is `#t`) and `tests/concurrency_wl`
+(golden, for the corners chez gets wrong).
+
+**This is a compatibility feature, not a performance one.** Threads
+interleave; they do not run at once. Four compute threads take as long as
+one.
+
+**Why not real parallelism (measured, WL 15.0.1, decided with the user).**
+A kernel evaluates one expression at a time and has no in-kernel threads;
+WL's only parallelism is separate kernel processes. They *can* share state
+— the `Concurrency` guide lists `SetSharedVariable`, `SetSharedFunction`,
+`CriticalSection`, `WithLock` — so "no shared state" would be wrong. The
+reason is cost and atomicity:
+
+| | |
+|---|---|
+| `LaunchKernels[2]` | 11.06 s |
+| Shared-variable access | **13 731 µs** vs **600 ns** local (~23 000×) |
+| Read-modify-write on a shared variable | **not atomic**: 400 increments gave 200 |
+| Subkernels with no sharing declared | each gets its own copy (`{1, 1}`, master `0`) |
+
+Idris touches `IORef`s constantly, so 13.7 ms per access is unusable, and
+file handles (`fstream[h]`) and `ProcessObject`s cannot cross a process
+boundary at all. Parallelism belongs in a wrapper over `ParallelMap` for
+**pure** functions instead, where nothing is shared and purity is visible
+in the type (`a -> b`, not `a -> IO b`) — not here.
+
+**Design.** A suspended thread is its continuation plus the value to resume
+it with; in CPS both are ordinary data (`Clo[...]`), so nothing captures a
+stack. The scheduler is itself a tail call: `schedule[]` pops the ready
+queue (FIFO) and applies the saved continuation.
+- **No `;` before a call that continues a thread** — WL loses the tail call
+  after `CompoundExpression`. All bookkeeping runs as an *argument* of the
+  call that follows it (`nextReady[]` inside `resumeThread[...]`,
+  `blockOn[parkWriter[...]]`), the same trick the codegen uses for effects.
+- `fork` makes the child ready and returns its id; the child's terminal
+  continuation is `Clo[finishThread, tid]` (main's stays `idK`). Main
+  finishing **ends the program**, as in chez: its value returns through the
+  tail calls to `runMain`, and queued threads are simply abandoned.
+- Ready queue empty and nothing timed out ⇒ `crash["deadlock: every thread
+  is blocked"]`, where chez would hang.
+
+**Two emission paths** (`emitForeign`, `Emit.idr`):
+- A **blocking** primitive is handed the continuation —
+  `chanGet[ty, ch, world, k]` — because a value returned through `k` cannot
+  transfer control, which is what blocking must do. These are
+  `cpsForeignTable` in `Foreign.idr`.
+- Everything else keeps `k[impl[...]]`, wrapped as
+  `step[k, impl[...]]` in threaded programs.
+
+**Yield points: blocking operations and effect boundaries** (decided with
+the user). `step` is wrapped round every foreign and `%extern` result, and
+yields when the thread's slice is up. That is what makes a thread
+busy-waiting on an `IORef` work — it would otherwise spin forever where
+chez makes progress (`tests/concurrency` covers it). A loop that performs
+no effect can still starve the others, which is harmless: it cannot observe
+another thread, so nothing is waiting on it.
+- **A count, not a clock.** `AbsoluteTime[]` costs about as much as the call
+  it guards, and counting keeps interleaving deterministic, which is what
+  lets a threaded test be diffed against chez. `sliceLength = 200` effects.
+- `step` is `If[readyQ === {} || fuel-- > 0, k[v], switchOut[k, v]]`: with
+  nothing else runnable it is one comparison, and `Or` short-circuits
+  before the counter is touched.
+- **Emitted only when the program uses concurrency** (`UsesThreads` ref,
+  set in `Codegen.idr` from `isConcurrencyForeign` over the reachable
+  definitions — a foreign is only present if reachable). A program without
+  threads compiles to exactly what it did before, so the hot path and
+  `json_001` are untouched. Checked: `tests/hello` contains no `step` call,
+  only the runtime's definition.
+- Measured cost of a per-*call* check, had we gone that way: +178 ns on a
+  692 ns bare tail call (a fuel counter +565 ns), i.e. ~10–14% on a real
+  generated call. Rejected for that reason.
+- **Preemption is possible if ever wanted:** `RunScheduledTask` does
+  interrupt a running evaluation, verified mid tail-chain (flag set at
+  0.3 s during a 1.81 s chain). It can only set a flag — WL cannot seize a
+  continuation — so generated code would still have to check it.
+
+**`errno` is per thread.** `lastErrno` is one global, and Idris's file code
+calls `openFile` and then reads errno; a switch in between would otherwise
+read another thread's. Saved and restored on every switch, so nothing else
+changed.
+
+**Timeouts fire only when nothing else can run.** No clock drives the
+scheduler, so `conditionWaitTimeout` and `channelGetWithTimeout` register a
+deadline and the scheduler, finding the ready queue empty, fires the
+earliest instead of crashing as a deadlock. Deterministic, needs no clock
+in the hot path, and it is exactly when a real timeout would matter. Idris
+cannot tell a timeout from a signal (both give `()`), so the only
+divergence is that a timeout never fires *early*. The timeout marker is its
+own sentinel, not `Con[0]` — `Con[0]` is both `Nothing` and the empty list,
+so it is a legitimate channel value.
+
+**Deliberate divergences from chez** (its versions are wrong; the first two
+are declared `partial` there):
+- `channelGetNonBlocking` / `channelGetWithTimeout` return `'()` and
+  `(box v)` on chez, which is not Idris's constructor representation at
+  all. Ours return real `Nothing`/`Just`.
+- chez's `semaphoreWait` uses `when` instead of a loop, so it can fall
+  through and leave the count at **−1** (and then swallow a later post).
+  Ours is a plain counting semaphore and cannot go negative.
+- chez's **barrier never resets** its counter, so a second round never
+  releases. Ours is reusable. (`tests/concurrency` still uses one round, so
+  it can be diffed against chez.)
+- `getThreadData` before `setThreadData` gives `#f` on chez, typed as the
+  caller's `a` — unsound, and it surfaces later as an unmatched case. We
+  crash.
+- `mutexRelease` by a non-owner is "unpredictable behavior" in the docs and
+  raises in chez; we crash. Mutexes are **recursive**, as documented.
+- **No spurious wakeups.** Cooperative scheduling has no preemption between
+  yield points, so a woken waiter really was signalled, and `IORef` access
+  is atomic by construction. Safer than chez — but it can hide races chez
+  exposes, so a threaded test must synchronise through channels to be
+  deterministic on both.
+
+**A harness bug this uncovered.** `scripts/conformance.sh`'s pruning ran
+`find . -name run`, which finds a test's *nested cases* too
+(`idris2/misc/golden001/000-hello`), judged them as tests in their own right
+and `rm -rf`'d them -- so golden001 was then asked to run a case that no
+longer existed (`/bin/sh: 1: cd: can't cd to 000-hello`). Pre-existing, and
+invisible while golden001 failed earlier at compiling its runner. Pruning
+now skips any directory with an ancestor that has a `run` file; the Runner
+only looks one level down (two under `idris2/`), so it never treated one as
+a test either. Note `tests after pruning` now counts those cases, so the
+number is larger than the number of tests run.
+
+**Limits (documented, not fixed):**
+- **Blocking I/O blocks every thread.** Pipe reads (`procOutBytes`) read to
+  EOF with no incremental form, so they cannot even be polled; a file read
+  blocks once at open, then serves from memory. `sleepSec`/`sleepMicro` and
+  `procWait` are the natural places to yield and do not yet.
+- **A thread cannot block inside an FFI callback.** `callback`/`odeRHS`
+  re-enter Idris as a nested direct-style evaluation under `idK` with no CPS
+  exit (an Idris `NDSolve` right-hand side, say), so there is nothing to
+  suspend.
+- Paclets: scheduler state is `Block`ed inside `callIdris`, so each call
+  starts with no threads and **threads still alive when the exported
+  function returns are discarded** (decided with the user) — consistent
+  with main returning ending a program.
+
+### A performance cliff in bind001 (open, 2026-11-26)
+
+`prelude/bind001` passed on Linux on 2026-11-23 (12.5M `Con` cells, under
+the 300 s cap, part of the 106/108). On 2026-11-26 it cannot finish in
+1200 s. **Not caused by the concurrency work** — established three ways,
+each a single-variable test:
+- its generated program contains **no `step` call** (the `UsesThreads`
+  gate works: it uses no concurrency);
+- compiled against **main's runtime** with the current compiler: equally
+  slow (1206 s vs 1207 s), program sections byte-identical;
+- compiled with **main's compiler** (worktree at `f5e1c49`): program
+  section **identical** to the current compiler's.
+
+So the same bytes run ~6x slower than three days ago. Also ruled out:
+- the kernel itself (a bare tail call measured **471 ns**, *faster* than
+  the 692 ns measured earlier the same day);
+- memory (kernel RSS ~350 MB, `si`/`so` zero, 4.2 GiB free, 81% idle CPU);
+- CPU contention (measured while the machine was idle);
+- the `WolframScript.conf` repair (equally slow with the file removed).
+
+**The shape is a cliff, not a gradient** — scaled-down copies, time net of
+the ~3.5 s kernel start:
+
+| n | `Con` cells | time |
+|---|---|---|
+| 150 | 11 325 | ~1.9 s |
+| 300 | 45 150 | ~2.1 s |
+| 600 | 180 300 | ~4.0 s |
+| **800** | **320 400** | **> 150 s** |
+| 1000 | 500 500 | > 150 s |
+| 1250 | 781 875 | > 300 s |
+
+Something changes between ~180k and ~320k cells. A sharp, reproducible
+threshold with small RSS suggests a WL evaluator or GC behaviour rather
+than our code, and it may be related to the unexplained quadratic
+list-walk recorded under "Data" — whose trigger is also still unknown.
+Worth its own session: bisect with a pure-WL program that builds the same
+`Con` chain, so Idris and the codegen are out of the picture entirely.
+
 ### Speed (2026-10-24)
 
 Measured on the three "too slow" conformance tests (scaled-down copies,
@@ -728,8 +911,10 @@ wrappers to primitive element types.
    **Conformance 2026-10-22:** Idris's own test suite runs against us
    (`scripts/conformance.sh`, [docs/conformance.md](docs/conformance.md)):
    **96/108 pass**; after step 4: **97/108**; after the speed work: **97–98/108**; after the op-table dispatch fix (2026-10-30): **99/108** (newints, bind001 now in time); after Data.Buffer (2026-11-01): **103/108**; after processes (2026-11-21): **106/108**, the same 106/108 on native
-   Linux (2026-11-23, no regressions). Remaining: speed (json_001),
-   concurrency (golden001's test runner).
+   Linux (2026-11-23, no regressions); **107/108 after concurrency
+   (2026-11-25)**, `golden001` passing. Remaining: speed (json_001).
+   `prelude/bind001` currently fails on the Linux machine — see "A
+   performance cliff in bind001" below; not caused by the concurrency work.
 3. ✅ **Done 2026-10-24** — **FFI + first wrappers.** Marshalling both
    directions; `Total`, `Map`, `Select`, `Length`, `Sort`. See "FFI
    marshalling".
@@ -806,8 +991,9 @@ wrappers to primitive element types.
      coloured too. No Node in WSL: `package_vsix.py` writes the `.vsix`
      zip and manifest itself.
 4. **Runtime gaps:** `Data.Buffer` — done 2026-11-01 (see "Buffers");
-   processes — done 2026-11-21 (see "Processes"); left: `json_001` speed
-   (a `DoublePow` fast path, or direct style), concurrency (golden001).
+   processes — done 2026-11-21 (see "Processes"); concurrency — done
+   2026-11-25 (see "Concurrency"; `golden001` passes). Left: `json_001`
+   speed (a `DoublePow` fast path, or direct style).
 5. **Wrapper draft generator:** given a WL function, read
    `SyntaxInformation`, `Options` and the documentation examples (see
    [docs/wrapper-mining.md](docs/wrapper-mining.md)), run the examples
@@ -819,17 +1005,22 @@ wrappers to primitive element types.
    drafts, never trusted: mined signatures are too narrow and miss
    exactly the facts wrappers exist to state.
 
-**Next up (as of 2026-11-21, after processes; main is `fb64942`).**
+**Next up (as of 2026-11-25, after concurrency).**
 Choices put to the user, not yet decided:
-- **Concurrency** (`System.Concurrency`: `fork`, channels, mutexes,
-  condition variables) — recommended. A kernel runs one thing at a time,
-  so threads would be green threads taking turns; with full CPS every
-  continuation is a resumable point, so a scheduler in the runtime fits
-  naturally. Also lets `idris2/misc/golden001`'s runner compile. High
-  effort, **plan mode first** (scheduling policy, what `fork` and blocking
-  operations yield, interaction with `runMain`'s time limit and with
-  paclet calls).
+- **`Wolfram.Parallel`** — real parallelism for **pure** functions, over
+  `ParallelMap`: a wrapper, not a runtime change. The measurements under
+  "Concurrency" are what rule it in — a pure function shares nothing, so it
+  never pays the 13.7 ms a shared access costs, and the precondition is
+  visible in the type (`a -> b`, not `a -> IO b`). Unlike concurrency it
+  gives real wall-clock speedup, bounded by `$ProcessorCount` (4 on the
+  Linux machine). Medium effort, no plan mode. Open: amortising the 11 s
+  subkernel launch, getting a `Clo` across the link, and whether Wolfram
+  Engine's free licence allows subkernels (this machine is Professional
+  with `$MaxLicenseSubprocesses` `Infinity`) — which matters for shipping.
 - **Wrapper draft generator** (item 5 below).
+- Concurrency gaps left deliberately (see "Concurrency"): yields in
+  `sleepSec`/`sleepMicro`/`procWait`, which would stop a sleeping thread
+  blocking the rest.
 - `json_001` speed — **re-measured on native Linux 2026-11-23: it
   completes in 346 s with correct output**, so it fails only our own
   300 s `WOLFDRIS_TIMEOUT`, and by ~15% rather than the ~77% the Windows
@@ -1152,6 +1343,18 @@ base, native WL 15.0.1) — no WSL, no Windows. 20/20 differential tests and
   Windows `wolframscript.exe` from WSL, and every program run pays it.
   Full differential suite 263 s (was ~13 min), conformance 1020 s (was
   ~55 min).
+- **`wolframscript` races on its own config file.** After a threaded
+  conformance run, `~/.config/Wolfram/WolframScript/WolframScript.conf`
+  held a duplicated `WOLFRAMSCRIPT_AUTHENTICATIONPATH` line and the
+  fragment `rnel` (the tail of a `WOLFRAMSCRIPT_KERNELPATH` line) —
+  interleaved writes from concurrent `wolframscript` processes. Every run
+  then printed `Failed to open configuaration file at path: ...` four
+  times, and because the kernel's stderr is merged into stdout **every
+  test failed on output**, with the program's own output still correct
+  below it. Fix: rewrite the file with one valid line per key (the valid
+  keys are listed by `wolframscript -configure`); removing it entirely
+  also silences the warning. Suspect this first if every test suddenly
+  fails with identical extra leading lines.
 
 ## Distribution
 

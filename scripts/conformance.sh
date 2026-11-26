@@ -28,6 +28,17 @@ cd "$work/tests" || exit 1
 drop() { rm -rf "$1"; }
 while read -r dir; do
   run="$dir/run"
+  # A directory inside another test directory holds that test's own cases
+  # (idris2/misc/golden001/000-hello), not a test of its own: its `run` is
+  # driven by the parent, and the rules below would judge it on its own and
+  # delete it. The runner only looks one level down (two under idris2), so
+  # it never treats one as a test either.
+  parent=$(dirname "$dir"); nested=0
+  while [ "$parent" != "." ] && [ "$parent" != "/" ]; do
+    if [ -f "$parent/run" ]; then nested=1; break; fi
+    parent=$(dirname "$parent")
+  done
+  if [ "$nested" -eq 1 ]; then continue; fi
   if grep -q -- '--cg' "$run"; then drop "$dir"; continue; fi
   if ! grep -qE '^\s*run |--exec|:exec|-o |build/exec' "$run" \
      && ! { [ -f "$dir/input" ] && grep -q ':exec' "$dir/input"; }; then

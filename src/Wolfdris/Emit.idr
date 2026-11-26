@@ -200,6 +200,14 @@ data LiftedDefs : Type where
 export
 data InScope : Type where
 
+||| Does the program use threads? Set once, from the reachable definitions
+||| (see isConcurrencyForeign). When it is False no yield check is emitted,
+||| so a program without threads compiles to exactly what it did before
+||| concurrency existed -- which matters because every effect would
+||| otherwise pay for it.
+export
+data UsesThreads : Type where
+
 ||| What to do with the value of the expression being translated.
 data Cont = Obj String | Meta (String -> Core String)
 
@@ -268,7 +276,7 @@ occursSym v code = go (unpack code)
 ||| Lift `body` (with parameters `params`, already generated) to a new
 ||| top-level definition taking the in-scope symbols it mentions first.
 ||| Returns the definition's name and those captured symbols.
-liftDef : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+liftDef : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
           {auto s : Ref InScope (List (Maybe Name, String))} ->
           String -> List String -> String -> Core (String, List String)
 liftDef kind params body
@@ -280,7 +288,7 @@ liftDef kind params body
          pure (name, caps)
 
 ||| Lift `body` and return a closure value for it.
-lift : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+lift : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
        {auto s : Ref InScope (List (Maybe Name, String))} ->
        String -> List String -> String -> Core String
 lift kind params body
@@ -293,7 +301,7 @@ lift kind params body
 ||| that mention many distinct symbols gets walked in full on every With --
 ||| measured: linear in the value's size, so quadratic in loops. A
 ||| definition's pattern substitution only walks its own small template.
-liftCall : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+liftCall : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
            {auto s : Ref InScope (List (Maybe Name, String))} ->
            String -> List String -> List String -> String -> Core String
 liftCall kind params args body
@@ -304,7 +312,7 @@ apply : Cont -> String -> Core String
 apply (Obj k) v = pure $ k ++ "[" ++ v ++ "]"
 apply (Meta m) v = m v
 
-reify : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+reify : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
         {auto s : Ref InScope (List (Maybe Name, String))} -> Cont -> Core String
 reify (Obj k) = pure k
 reify (Meta m)
@@ -314,7 +322,7 @@ reify (Meta m)
 
 ||| Branching needs a continuation every branch can share: bind a Meta to a
 ||| join point once rather than duplicating the rest of the code per branch.
-withJoin : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+withJoin : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
            {auto s : Ref InScope (List (Maybe Name, String))} ->
            Cont -> (Cont -> Core String) -> Core String
 withJoin (Obj k) body = body (Obj k)
@@ -329,7 +337,7 @@ isSymbol : String -> Bool
 isSymbol = all (\c => isAlphaNum c || c == '$' || c == '`') . unpack
 
 mutual
-  cps : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+  cps : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
         {auto s : Ref InScope (List (Maybe Name, String))} -> NamedCExp -> Cont -> Core String
   cps (NmLocal _ n) c = apply c !(localRef n)
   cps (NmRef _ n) c = apply c (globalSym n)
@@ -367,10 +375,15 @@ mutual
           do let e = fromMaybe
                        (rt "crash[" ++ wlString ("extern not implemented: " ++ nameStr p) ++ "]")
                        (extPrim (nameStr (dropAllNS p)) vs)
-             t <- freshName "t"
-             body <- bound [t] (apply c t)
-             -- the effect runs as the argument, before the body
-             liftCall "eff" [t] [e] body
+             threads <- get UsesThreads
+             if threads
+                then do -- step needs a real continuation to park
+                        kk <- reify c
+                        pure $ rt "step[" ++ kk ++ ", " ++ e ++ "]"
+                else do t <- freshName "t"
+                        body <- bound [t] (apply c t)
+                        -- the effect runs as the argument, before the body
+                        liftCall "eff" [t] [e] body
   cps (NmForce _ _ e) c
       = cps e $ Meta $ \t => pure $ t ++ "[" ++ !(reify c) ++ "]"
   cps (NmDelay _ _ e) c
@@ -395,14 +408,14 @@ mutual
   cps (NmCrash _ msg) _ = pure $ rt "crashRaw[" ++ wlString msg ++ "]"
 
   ||| Translate arguments left to right, then build from their values.
-  cpsList : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+  cpsList : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
             {auto s : Ref InScope (List (Maybe Name, String))} ->
             List NamedCExp -> (List String -> Core String) -> Core String
   cpsList [] k = k []
   cpsList (e :: es) k = cps e $ Meta $ \v => cpsList es (\vs => k (v :: vs))
 
   ||| Closures take one argument (and a continuation) at a time.
-  applyClosure : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+  applyClosure : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
                  {auto s : Ref InScope (List (Maybe Name, String))} ->
                  String -> List String -> Cont -> Core String
   applyClosure fv [] c = apply c fv
@@ -410,7 +423,7 @@ mutual
   applyClosure fv (a :: as) c
       = pure $ fv ++ "[" ++ a ++ ", " ++ !(reify (Meta $ \g => applyClosure g as c)) ++ "]"
 
-  conAlt : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+  conAlt : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
            {auto s : Ref InScope (List (Maybe Name, String))} ->
            String -> Cont -> NamedConAlt -> Core String
   conAlt sc c (MkNConAlt n _ tag args body)
@@ -421,12 +434,12 @@ mutual
                                   else liftCall "alt" names (take (length args) fields) body'
            pure $ tagLit n tag ++ ", " ++ branch
 
-  constAlt : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+  constAlt : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
              {auto s : Ref InScope (List (Maybe Name, String))} ->
              Cont -> NamedConstAlt -> Core String
   constAlt c (MkNConstAlt v body) = pure $ constant v ++ ", " ++ !(cps body c)
 
-  defaultBranch : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+  defaultBranch : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
                   {auto s : Ref InScope (List (Maybe Name, String))} ->
                   Maybe NamedCExp -> Cont -> Core String
   defaultBranch (Just d) c = cps d c
@@ -436,7 +449,7 @@ mutual
 ||| runtime runner (runMain, or runLibrary for a paclet) that provides the
 ||| stack-overflow backstop.
 export
-emitMain : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+emitMain : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
            {auto s : Ref InScope (List (Maybe Name, String))} ->
            (runner : String) -> NamedCExp -> Core String
 emitMain runner e = pure $ rt runner ++ "[" ++ !(cps e (Obj idK)) ++ "]"
@@ -448,30 +461,46 @@ noValue CFWorld = True
 noValue (CFUser (UN (Basic "Type")) []) = True
 noValue _ = False
 
-emitForeign : FC -> Name -> List String -> List CFType -> Core String
+emitForeign : {auto uth : Ref UsesThreads Bool} ->
+              FC -> Name -> List String -> List CFType -> Core String
 emitForeign fc n specs fargs
     = do -- Zip with fargs: [1 .. 0] is [1, 0] in Idris, not [].
          let xs = zipWith (\i, _ => genContext ++ "x" ++ show i) [1 .. length fargs] fargs
              k = genContext ++ "k"
-         call <- case lookupForeign n of
-           Just impl => pure $ impl ++ "[" ++ commas xs ++ "]"
-           Nothing => case wolframSpec specs of
-             Just fn => let args = map fst (filter (not . noValue . snd) (zip xs fargs)) in
-                        pure $ fn ++ "[" ++ commas args ++ "]"
-             Nothing => throw $ GenericMsg fc $
-               "Wolfdris: no Wolfram implementation for foreign function "
-               ++ nameStr n ++ ". Its specs: " ++ show specs
-         -- Foreign implementations are direct style; hand the result to k.
-         -- Zero-arity ones are values, referenced without [].
-         pure $ if null fargs
-                   then globalSym n ++ " := " ++ call
-                   else globalSym n ++ "[" ++ commas (map (++ "_") (xs ++ [k])) ++ "] := "
-                        ++ k ++ "[" ++ call ++ "]"
+         case lookupCpsForeign n of
+           -- A blocking operation is handed the continuation itself: it may
+           -- park the thread instead of returning a value (see
+           -- cpsForeignTable). The call is already in tail position.
+           Just impl =>
+             pure $ globalSym n ++ "[" ++ commas (map (++ "_") (xs ++ [k])) ++ "] := "
+                    ++ impl ++ "[" ++ commas (xs ++ [k]) ++ "]"
+           Nothing => do
+             call <- case lookupForeign n of
+               Just impl => pure $ impl ++ "[" ++ commas xs ++ "]"
+               Nothing => case wolframSpec specs of
+                 Just fn => let args = map fst (filter (not . noValue . snd) (zip xs fargs)) in
+                            pure $ fn ++ "[" ++ commas args ++ "]"
+                 Nothing => throw $ GenericMsg fc $
+                   "Wolfdris: no Wolfram implementation for foreign function "
+                   ++ nameStr n ++ ". Its specs: " ++ show specs
+             -- Foreign implementations are direct style; hand the result to
+             -- k. In a threaded program that goes through the runtime's
+             -- step, which lets another thread run when this one's slice is
+             -- up -- the effect still happens first, as step's argument.
+             -- Zero-arity ones are values, referenced without [].
+             threads <- get UsesThreads
+             let handOn = if threads
+                             then rt "step[" ++ k ++ ", " ++ call ++ "]"
+                             else k ++ "[" ++ call ++ "]"
+             pure $ if null fargs
+                       then globalSym n ++ " := " ++ call
+                       else globalSym n ++ "[" ++ commas (map (++ "_") (xs ++ [k])) ++ "] := "
+                            ++ handOn
 
 ||| One top-level definition. Constructors need no code. Definitions lifted
 ||| out of its expressions accumulate in the LiftedDefs ref.
 export
-emitDef : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} ->
+emitDef : {auto f : Ref Fresh Int} -> {auto l : Ref LiftedDefs (List String)} -> {auto uth : Ref UsesThreads Bool} ->
           {auto s : Ref InScope (List (Maybe Name, String))} -> (Name, FC, NamedDef) -> Core String
 -- A top-level Lazy constant: memoise its forced value, as chez's
 -- (define f (delay ...)) does, so forcing it twice doesn't recompute.

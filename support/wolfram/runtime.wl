@@ -89,8 +89,13 @@ runLibrary[main_] := callIdris[main;];
    a Failure, so the caller's kernel survives. A user's abort still
    aborts. *)
 SetAttributes[callIdris, HoldAll];
+(* The scheduler state is Block'ed too, so each call from WL starts with no
+   threads and any still alive when the call returns are discarded -- as
+   main returning ends a program. threadCount is deliberately *not* reset,
+   so thread ids stay unique across calls. *)
 callIdris[e_] := Block[{$IterationLimit = Infinity, $RecursionLimit = recursionLimit,
-    $Messages = {}, inCall = True, overflowed = False},
+    $Messages = {}, inCall = True, overflowed = False,
+    readyQ = {}, curThread = 0, fuel = sliceLength, timedWaiters = {}},
   CheckAbort[
     Catch[e, idrisCrash, idrisFailure[#1] &],
     If[overflowed, idrisFailure["stack overflow (recursion too deep)"], Abort[]]]];
@@ -560,8 +565,16 @@ setEnv[v_, val_, overwrite_, _] := (
 unsetEnv[v_, _] := (SetEnvironment[v -> None]; 0);
 unixTime[_] := UnixTime[];
 getPID[_] := $ProcessID;
-sleepSec[s_, _] := (Pause[s]; unit);
-sleepMicro[us_, _] := (Pause[us/10^6]; unit);
+(* Sleeping yields: with other threads runnable they get the time, and the
+   sleeper is resumed once its deadline passes (fireTimeout waits for it
+   when nothing else can run). Alone, this is just Pause as before. *)
+sleepUs[us_, k_] := If[readyQ === {},
+  ackUnitAfter[Pause[us/10^6], k],
+  blockOn[parkSleeper[us, k]]];
+ackUnitAfter[_, k_] := k[unit];
+parkSleeper[us_, k_] := addTimed[us, k, unit, "sleep", 0];
+sleepSec[s_, _, k_] := sleepUs[s*10^6, k];
+sleepMicro[us_, _, k_] := sleepUs[us, k];
 nProcessors[_] := $ProcessorCount;
 termSetup[_] := unit;
 termZero[_] := 0;
@@ -1047,6 +1060,306 @@ messageArg[HoldCompleteForm[s_Symbol]] :=
   StringDelete[SymbolName[Unevaluated[s]], "$" ~~ DigitCharacter .. ~~ EndOfString];
 messageArg[HoldCompleteForm[x_]] := x;
 messageArg[x_] := x;
+
+(* ---- Concurrency (System.Concurrency, Prelude.fork) ---- *)
+(* Green threads: one kernel evaluates one expression at a time, so threads
+   take turns rather than running at once. A suspended thread is just its
+   continuation and the value to resume it with -- in CPS both are ordinary
+   data (Clo[...]), so nothing has to capture a stack.
+
+   Why not real parallelism: WL's only parallelism is separate kernel
+   processes with copy semantics. They *can* share state
+   (SetSharedVariable), but measured on WL 15.0.1 an access costs 13.7 ms
+   against 600 ns for a local one, read-modify-write is not atomic (400
+   shared increments gave 200), and file handles and ProcessObjects cannot
+   cross at all. Idris threads share IORefs freely, so that is unusable.
+   Threads here interleave: four compute threads take as long as one.
+
+   Tail calls: nothing below may put a ";" before a call that continues a
+   thread -- WL loses the tail call after CompoundExpression (the table in
+   CLAUDE.md). So bookkeeping runs as an *argument* of the call that
+   follows it, the same trick the codegen uses for effects. *)
+
+threadCount = 0;        (* last id handed out; the main thread is 0 *)
+curThread = 0;
+(* Ready threads, FIFO: {id, continuation, value to resume with}. *)
+readyQ = {};
+finished[_] := False;
+joined[_] := False;     (* threadWait is one-shot, as chez's semaphore is *)
+joiners[_] := {};
+(* errno is per thread: Idris's file code calls openFile and then reads
+   errno, so a switch in between would otherwise read another thread's. *)
+threadErrno[_] := 0;
+
+readyPush[tid_, k_, v_] := AppendTo[readyQ, {tid, k, v}];
+
+(* Resume the next ready thread. nextReady does the bookkeeping as an
+   argument, so resumeThread's call stays a tail call. An empty queue here
+   means every other thread is blocked -- the running one has just blocked
+   or finished, so nothing can make progress. The main thread finishing
+   never reaches this: its value returns through the tail calls to
+   runMain, which is what ends the program. *)
+schedule[] := Which[
+  readyQ =!= {}, resumeThread[nextReady[]],
+  timedWaiters =!= {}, resumeThread[fireTimeout[]],
+  True, crash["deadlock: every thread is blocked"]];
+nextReady[] := With[{t = First[readyQ]},
+  readyQ = Rest[readyQ];
+  clearTimed[t[[1]]];
+  threadErrno[curThread] = lastErrno;
+  curThread = t[[1]];
+  lastErrno = threadErrno[curThread];
+  fuel = sliceLength;
+  t];
+resumeThread[t_] := t[[2]][t[[3]]];
+(* Give up the processor; the argument has already parked this thread. *)
+blockOn[_] := schedule[];
+
+(* ---- Threads ---- *)
+(* fork doesn't block, so it is an ordinary foreign: it makes the child
+   ready and hands back its id. *)
+forkThread[act_, _] := (threadCount++;
+  readyPush[threadCount, startThread[act, threadCount], unit];
+  ThreadH[threadCount]);
+(* An IO action is its PrimIO function: apply the world token, then the
+   thread's terminal continuation (main's stays idK). *)
+startThread[act_, tid_][_] := act[world, Clo[finishThread, tid]];
+finishThread[tid_, _] := blockOn[markFinished[tid]];
+markFinished[tid_] := (finished[tid] = True; wakeJoiners[tid]);
+wakeJoiners[tid_] := With[{q = joiners[tid]},
+  joiners[tid] = {};
+  Scan[readyPush[#[[1]], #[[2]], unit] &, q]];
+
+(* One-shot, as chez: the child posts its semaphore once, so a second wait
+   on the same ThreadID never returns. Here it deadlocks instead of
+   hanging, which is a louder version of the same bug. *)
+threadWaitH[ThreadH[tid_], _, k_] := If[TrueQ[finished[tid]] && !TrueQ[joined[tid]],
+  waitDone[takeJoin[tid], k],
+  blockOn[parkJoiner[tid, k]]];
+takeJoin[tid_] := (joined[tid] = True);
+waitDone[_, k_] := k[unit];
+parkJoiner[tid_, k_] := AppendTo[joiners[tid], {curThread, k}];
+
+(* ---- Channels ---- *)
+(* A one-slot buffer, as chez's is: a put blocks only while the slot is
+   still full, a get only while it is empty. Waiters are FIFO, so delivery
+   order is deterministic (chez wakes an arbitrary waiter). *)
+chanCount = 0;
+chanFull[_] := False;
+chanVal[_] := Null;
+chanReaders[_] := {};   (* {id, continuation} *)
+chanWriters[_] := {};   (* {id, continuation, value} *)
+
+newChannel[_, _] := (chanCount++; ChanH[chanCount]);
+
+chanPut[_, ChanH[i_], v_, _, k_] := Which[
+  chanReaders[i] =!= {}, putDone[handOff[i, v], k],
+  !TrueQ[chanFull[i]], putDone[fillSlot[i, v], k],
+  True, blockOn[parkWriter[i, v, k]]];
+handOff[i_, v_] := With[{r = First[chanReaders[i]]},
+  chanReaders[i] = Rest[chanReaders[i]];
+  readyPush[r[[1]], r[[2]], v]];
+fillSlot[i_, v_] := (chanVal[i] = v; chanFull[i] = True);
+putDone[_, k_] := k[unit];
+parkWriter[i_, v_, k_] := AppendTo[chanWriters[i], {curThread, k, v}];
+
+chanGet[_, ChanH[i_], _, k_] := Which[
+  TrueQ[chanFull[i]], deliver[takeSlot[i], k],
+  chanWriters[i] =!= {}, deliver[takeFromWriter[i], k],
+  True, blockOn[parkReader[i, k]]];
+takeSlot[i_] := With[{v = chanVal[i]},
+  chanFull[i] = False; chanVal[i] = Null;
+  If[chanWriters[i] =!= {}, promoteWriter[i]];
+  v];
+promoteWriter[i_] := With[{w = First[chanWriters[i]]},
+  chanWriters[i] = Rest[chanWriters[i]];
+  chanVal[i] = w[[3]]; chanFull[i] = True;
+  readyPush[w[[1]], w[[2]], unit]];
+takeFromWriter[i_] := With[{w = First[chanWriters[i]]},
+  chanWriters[i] = Rest[chanWriters[i]];
+  readyPush[w[[1]], w[[2]], unit];
+  w[[3]]];
+deliver[v_, k_] := k[v];
+parkReader[i_, k_] := AppendTo[chanReaders[i], {curThread, k}];
+
+(* ---- Effect boundary ---- *)
+(* Wrapped round every foreign and %extern result, but only in programs
+   that use concurrency (see emitForeign and the NmExtPrim case in
+   Emit.idr). Hand the value to the continuation, first giving the other
+   threads a turn if this one has used up its slice. With nothing else
+   runnable -- every single-threaded program -- this is one comparison, and
+   Or short-circuits before the counter is even touched.
+   A count rather than a clock: AbsoluteTime[] costs about as much as the
+   call it guards, and counting keeps the interleaving deterministic, which
+   is what lets a threaded test be diffed against chez. *)
+sliceLength = 200;
+fuel = 200;
+step[k_, v_] := If[readyQ === {} || fuel-- > 0, k[v], switchOut[k, v]];
+switchOut[k_, v_] := blockOn[parkCurrent[k, v]];
+parkCurrent[k_, v_] := readyPush[curThread, k, v];
+
+(* ---- Mutexes ---- *)
+(* Recursive, as System.Concurrency documents: the owning thread may
+   reacquire, and needs as many releases. Release by a non-owner is
+   "unpredictable behavior" there and raises in chez; we crash. *)
+mutexCount = 0;
+mutexOwner[_] := Null;
+mutexDepth[_] := 0;
+mutexWaiters[_] := {};
+newMutex[_] := (mutexCount++; MutexH[mutexCount]);
+
+mutexAcq[MutexH[i_], _, k_] := Which[
+  mutexOwner[i] === Null, ackUnit[takeMutex[i], k],
+  mutexOwner[i] === curThread, ackUnit[deepen[i], k],
+  True, blockOn[parkMutex[i, k]]];
+takeMutex[i_] := (mutexOwner[i] = curThread; mutexDepth[i] = 1);
+deepen[i_] := mutexDepth[i]++;
+parkMutex[i_, k_] := AppendTo[mutexWaiters[i], {curThread, k}];
+ackUnit[_, k_] := k[unit];
+
+mutexRel[MutexH[i_], _, k_] := If[mutexOwner[i] =!= curThread,
+  crash["mutexRelease: this thread does not own the mutex"],
+  ackUnit[dropMutex[i], k]];
+(* Release one level; at zero, hand the mutex straight to the first waiter
+   so no one can take it in between (there is no preemption here anyway). *)
+dropMutex[i_] := If[--mutexDepth[i] > 0, Null, handMutex[i]];
+handMutex[i_] := If[mutexWaiters[i] === {},
+  mutexOwner[i] = Null,
+  With[{w = First[mutexWaiters[i]]},
+    mutexWaiters[i] = Rest[mutexWaiters[i]];
+    mutexOwner[i] = w[[1]]; mutexDepth[i] = 1;
+    readyPush[w[[1]], w[[2]], unit]]];
+
+(* ---- Condition variables ---- *)
+(* conditionWait releases the mutex, blocks, and reacquires before
+   returning, so waking is itself a second blocking step: the waiter is
+   parked with a continuation that acquires the mutex first.
+   Cooperative scheduling means there are no spurious wakeups, so a waiter
+   that is woken really was signalled (chez's can wake on its own, which is
+   why its own channel code re-checks in a loop). *)
+condCount = 0;
+condWaiters[_] := {};
+newCond[_] := (condCount++; CondH[condCount]);
+
+condWait[CondH[ci_], MutexH[mi_], _, k_] := blockOn[parkCond[ci, mi, k]];
+parkCond[ci_, mi_, k_] := (
+  AppendTo[condWaiters[ci], {curThread, Clo[condReacquire, mi, k]}];
+  dropMutex[mi]);
+condReacquire[mi_, k_, _] := mutexAcq[MutexH[mi], Null, k];
+
+condSignal[CondH[ci_], _, k_] := ackUnit[wakeOneCond[ci], k];
+wakeOneCond[ci_] := If[condWaiters[ci] =!= {},
+  With[{w = First[condWaiters[ci]]},
+    condWaiters[ci] = Rest[condWaiters[ci]];
+    readyPush[w[[1]], w[[2]], unit]]];
+condBroadcast[CondH[ci_], _, k_] := ackUnit[wakeAllCond[ci], k];
+wakeAllCond[ci_] := With[{q = condWaiters[ci]},
+  condWaiters[ci] = {};
+  Scan[readyPush[#[[1]], #[[2]], unit] &, q]];
+
+(* Timeouts. There is no clock driving the scheduler, so a timed wait fires
+   only when nothing else can run -- which is exactly when a real timeout
+   would be the difference between progress and none. The deadline orders
+   several timed waiters against each other. Idris cannot tell a timeout
+   from a signal (both give ()), so this is observationally faithful except
+   that a timeout never fires early. *)
+timedWaiters = {};   (* {deadline, tid, continuation, value, kind, id} *)
+addTimed[us_, k_, v_, kind_, id_] := AppendTo[timedWaiters,
+  {AbsoluteTime[] + us/10^6, curThread, k, v, kind, id}];
+condWaitTimeout[CondH[ci_], MutexH[mi_], us_, _, k_] :=
+  blockOn[parkCondTimed[ci, mi, us, k]];
+parkCondTimed[ci_, mi_, us_, k_] := (
+  addTimed[us, Clo[condReacquire, mi, k], unit, "cond", ci];
+  parkCond[ci, mi, k]);
+
+(* Drop a timed-out thread from the queue it was parked on. *)
+dropWaiter["cond", ci_, tid_] := condWaiters[ci] = DeleteCases[condWaiters[ci], {tid, _}];
+dropWaiter["chan", i_, tid_] := chanReaders[i] = DeleteCases[chanReaders[i], {tid, _}];
+dropWaiter["sleep", _, _] := Null;   (* a sleeper is on no queue *)
+(* Earliest deadline first; forget every other timed wait by that thread. *)
+fireTimeout[] := With[{w = First[SortBy[timedWaiters, First]]},
+  (* Nothing else can run, so waiting really is the thing to do. *)
+  If[w[[1]] > AbsoluteTime[], Pause[w[[1]] - AbsoluteTime[]]];
+  timedWaiters = DeleteCases[timedWaiters, {_, w[[2]], ___}];
+  dropWaiter[w[[5]], w[[6]], w[[2]]];
+  threadErrno[curThread] = lastErrno;
+  curThread = w[[2]];
+  lastErrno = threadErrno[curThread];
+  fuel = sliceLength;
+  {w[[2]], w[[3]], w[[4]]}];
+(* A thread resumed normally has no pending timeout any more. *)
+clearTimed[tid_] := timedWaiters = DeleteCases[timedWaiters, {_, tid, ___}];
+
+(* ---- Semaphores ---- *)
+(* A plain counting semaphore. chez's wait uses `when` instead of a loop and
+   can leave the count at -1 (and then swallow a later post); cooperative
+   handoff makes that impossible here. *)
+semCount = 0;
+semVal[_] := 0;
+semWaiters[_] := {};
+newSem[n_, _] := (semCount++; semVal[semCount] = Max[n, 0]; SemaH[semCount]);
+semPost[SemaH[i_], _, k_] := ackUnit[doPost[i], k];
+doPost[i_] := If[semWaiters[i] === {},
+  semVal[i]++,
+  With[{w = First[semWaiters[i]]},
+    semWaiters[i] = Rest[semWaiters[i]];
+    readyPush[w[[1]], w[[2]], unit]]];
+semWait[SemaH[i_], _, k_] := If[semVal[i] > 0,
+  ackUnit[semTake[i], k],
+  blockOn[parkSem[i, k]]];
+semTake[i_] := semVal[i]--;
+parkSem[i_, k_] := AppendTo[semWaiters[i], {curThread, k}];
+
+(* ---- Barriers ---- *)
+(* Reusable: the count resets when the barrier releases. chez never resets
+   its counter, so a second round there never releases -- a bug we don't
+   copy. The last arriver doesn't block, as in chez. *)
+barCount = 0;
+barNeed[_] := 0;
+barAt[_] := 0;
+barWaiters[_] := {};
+newBarrier[n_, _] := (barCount++; barNeed[barCount] = Max[n, 1];
+  barAt[barCount] = 0; BarrierH[barCount]);
+barWait[BarrierH[i_], _, k_] := If[barAt[i] + 1 >= barNeed[i],
+  ackUnit[releaseBarrier[i], k],
+  blockOn[parkBarrier[i, k]]];
+releaseBarrier[i_] := With[{q = barWaiters[i]},
+  barWaiters[i] = {}; barAt[i] = 0;
+  Scan[readyPush[#[[1]], #[[2]], unit] &, q]];
+parkBarrier[i_, k_] := (barAt[i]++; AppendTo[barWaiters[i], {curThread, k}]);
+
+(* ---- Thread id and thread-local data ---- *)
+threadIdH[_] := curThread;
+threadDataSet[_] := False;
+threadDataVal[_] := Null;
+setThreadDataH[_, v_, _] := (threadDataSet[curThread] = True;
+  threadDataVal[curThread] = v; unit);
+(* chez hands back #f when nothing was set, typed as the caller's `a` --
+   unsound, and it shows up later as an unmatched case. Crash instead. *)
+getThreadDataH[_, _] := If[TrueQ[threadDataSet[curThread]],
+  threadDataVal[curThread],
+  crash["getThreadData: this thread has no thread data set"]];
+
+(* ---- Non-blocking and timed channel reads ---- *)
+(* Both return Maybe. chez's versions hand back '() and (box v), which is
+   not Idris's constructor representation at all -- they are broken there,
+   and declared partial; ours use the real Nothing/Just. *)
+chanGetNB[_, ChanH[i_], _] := Which[
+  TrueQ[chanFull[i]], Con[1, takeSlot[i]],
+  chanWriters[i] =!= {}, Con[1, takeFromWriter[i]],
+  True, Con[0]];
+chanGetTimeout[_, ChanH[i_], ms_, _, k_] := Which[
+  TrueQ[chanFull[i]], deliver[Con[1, takeSlot[i]], k],
+  chanWriters[i] =!= {}, deliver[Con[1, takeFromWriter[i]], k],
+  True, blockOn[parkReaderTimed[i, ms, k]]];
+parkReaderTimed[i_, ms_, k_] := (
+  addTimed[ms*1000, Clo[justK, k], timedOutMark, "chan", i];
+  AppendTo[chanReaders[i], {curThread, Clo[justK, k]}]);
+(* A value delivered by a putter arrives bare and becomes Just; a timeout
+   arrives as the sentinel and becomes Nothing. It has to be a sentinel
+   rather than Con[0], because Con[0] is itself a legitimate channel value
+   (it is both Nothing and the empty list). *)
+justK[k_, v_] := k[If[v === timedOutMark, Con[0], Con[1, v]]];
 
 $ContextPath = WolfdrisRT`$savedContextPath;
 End[];

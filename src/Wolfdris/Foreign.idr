@@ -6,10 +6,65 @@ module Wolfdris.Foreign
 
 import Core.Name
 import Data.List
+import Data.Maybe
 import Data.String
 import Wolfdris.Mangle
 
 %default covering
+
+||| Concurrency operations that never block, so they are ordinary foreigns:
+||| creating a handle, reading the thread id, a non-blocking poll.
+export
+concurrencyTable : List (String, String)
+concurrencyTable =
+  [ ("Prelude.IO.prim__fork", "forkThread")
+  , ("System.Concurrency.prim__makeChannel", "newChannel")
+  , ("System.Concurrency.prim__makeMutex", "newMutex")
+  , ("System.Concurrency.prim__makeCondition", "newCond")
+  , ("System.Concurrency.prim__makeSemaphore", "newSem")
+  , ("System.Concurrency.prim__makeBarrier", "newBarrier")
+  , ("System.Concurrency.prim__getThreadId", "threadIdH")
+  , ("System.Concurrency.prim__setThreadData", "setThreadDataH")
+  , ("System.Concurrency.prim__getThreadData", "getThreadDataH")
+  , ("System.Concurrency.prim__channelGetNonBlocking", "chanGetNB")
+  ]
+
+||| Other operations that block and so also need the continuation, but are
+||| not themselves concurrency: a program that only sleeps has no threads,
+||| so it must not be treated as threaded (no yield checks) -- it just needs
+||| the sleep to be able to park if threads do exist.
+export
+blockingTable : List (String, String)
+blockingTable =
+  [ ("System.prim__sleep", "sleepSec")
+  , ("System.prim__usleep", "sleepMicro")
+  ]
+
+||| Foreigns whose implementation needs the continuation, because it may
+||| suspend the calling thread instead of returning: the runtime decides
+||| whether to continue (`k[v]`) or park `k` on a wait queue and run
+||| another thread. Emitted as `impl[args..., k]` rather than the usual
+||| `k[impl[args...]]` -- a value handed back through `k` cannot transfer
+||| control, which is exactly what blocking has to do. The ones that only
+||| wake another thread (signal, post, release) are here too, since they
+||| are written in the same style.
+export
+cpsForeignTable : List (String, String)
+cpsForeignTable =
+  [ ("Prelude.IO.prim__threadWait", "threadWaitH")
+  , ("System.Concurrency.prim__channelGet", "chanGet")
+  , ("System.Concurrency.prim__channelPut", "chanPut")
+  , ("System.Concurrency.prim__channelGetWithTimeout", "chanGetTimeout")
+  , ("System.Concurrency.prim__mutexAcquire", "mutexAcq")
+  , ("System.Concurrency.prim__mutexRelease", "mutexRel")
+  , ("System.Concurrency.prim__conditionWait", "condWait")
+  , ("System.Concurrency.prim__conditionWaitTimeout", "condWaitTimeout")
+  , ("System.Concurrency.prim__conditionSignal", "condSignal")
+  , ("System.Concurrency.prim__conditionBroadcast", "condBroadcast")
+  , ("System.Concurrency.prim__semaphorePost", "semPost")
+  , ("System.Concurrency.prim__semaphoreWait", "semWait")
+  , ("System.Concurrency.prim__barrierWait", "barWait")
+  ] ++ blockingTable
 
 ||| Idris name -> runtime function (in the WolfdrisRT` context). Runtime
 ||| functions receive every argument, including the world token.
@@ -41,8 +96,6 @@ foreignTable =
   , ("System.prim__unsetEnv", "unsetEnv")
   , ("System.prim__time", "unixTime")
   , ("System.prim__getPID", "getPID")
-  , ("System.prim__sleep", "sleepSec")
-  , ("System.prim__usleep", "sleepMicro")
   , ("System.Info.prim__getNProcessors", "nProcessors")
   , ("System.Term.prim__setupTerm", "termSetup")
   , ("System.Term.prim__getTermCols", "termZero")
@@ -128,11 +181,27 @@ foreignTable =
   , ("System.Clock.prim__osClockValid", "clockValid")
   , ("System.Clock.prim__osClockSecond", "clockSecond")
   , ("System.Clock.prim__osClockNanosecond", "clockNanosecond")
-  ]
+  ] ++ concurrencyTable
 
 export
 lookupForeign : Name -> Maybe String
 lookupForeign n = map rt (lookup (nameStr n) foreignTable)
+
+export
+lookupCpsForeign : Name -> Maybe String
+lookupCpsForeign n = map rt (lookup (nameStr n) cpsForeignTable)
+
+||| Does this name belong to the concurrency support? A foreign definition
+||| only reaches the backend when it is reachable, so finding one of these
+||| among a program's definitions means the program really uses threads --
+||| which is what decides whether effects need a yield check (see `step` in
+||| the runtime and emitForeign in Emit.idr).
+export
+isConcurrencyForeign : Name -> Bool
+isConcurrencyForeign n
+    = let s = nameStr n in
+      (isJust (lookup s concurrencyTable) || isJust (lookup s cpsForeignTable))
+        && not (isJust (lookup s blockingTable))
 
 ||| The function named by a `wolfram:` spec, e.g. "wolfram:StringLength".
 export
