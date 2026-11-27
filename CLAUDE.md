@@ -994,6 +994,92 @@ the failing observation first, not the inference code.
 List String` (4 observations). It has no natural home yet — a one-function
 `Wolfram.Text` is thin — so it is left in `build/drafts/StringSplit/`.
 
+### Finishing conformance (2026-11-27)
+
+Build step 2 closed: **110/111**, the only failure the WL walk stall in
+`prelude/bind001`. Nothing in the codegen changed. The work was one decision,
+one real runtime bug and two exclusions that were not what they claimed.
+
+**The decision (with the user): the 300 s cap is a runaway guard, not a
+performance claim.** `scripts/conformance.sh` says so in its own comment --
+the Idris runner has no per-test timeout, so one hang blocked a whole run for
+90 minutes -- and our differential suite already uses 900 s for the same job.
+`contrib/json_001` always produced **correct output**; it only exceeded that
+guard. So a test that is merely slow now gets its own measured limit from
+**`conformance/timeouts.txt`**, which the script prepends to that test's copy
+of its `run` script (we run from our own copy of the tree, and none of those
+scripts has a shebang). The default stays 300 s for the other 110, and an
+explicit `WOLFDRIS_TIMEOUT` in the environment overrides the default but
+**not** a per-test entry: a measured fact about one test should not be
+silently overridable by a preference.
+
+Rejected: raising the global cap (a stalled test would then burn 900 s of a
+thread slot, which `bind001` demonstrably does), and optimising into the cap
+-- see the next paragraph for why that was not reachable.
+
+**`DoublePow` was the wrong lever, and this file said it was the right one.**
+Plan item 4 recorded "a `DoublePow` fast path, or direct style" for
+`json_001`. Counting op-table call sites in the generated program:
+
+| sites | op |
+|---|---|
+| 5 | `Sub`/`Int` |
+| 5 | `Add`/`Int` |
+| 2 | `Mul`/`Int` |
+| 1 each | `StrHead`, `StrCons`, `ShiftR`/`Bits16`, `Mod`/`Int`, `Div`/`Int` |
+
+**Zero `Double` call sites of any kind.** The test round-trips 55,296
+characters through JSON `show`/`parse` and never touches a float. Profiled on
+a 500-character copy: 1.21M calls, ~2,420 per character (~134M for the real
+test), the top being `Text.Lexer.Core.scan` 65k, `Prelude.== Eq Char` 28k,
+`Text.Parser.Core.doParse` 17k. **No primitive appears anywhere near the
+top.** It is flat CPS call overhead inside Idris's lexer and parser -- library
+code we do not control. Direct style (est. 1.3--1.5x, see "Speed") from
+448--494 s lands at 330--380 s, so optimising into a 300 s cap was not
+reachable either. Also checked: **no `step` call sites**, so concurrency did
+not regress it.
+
+**Timing, and a correction to this file.** Measured on Linux: **325 s** in the
+full run under `--threads 4`, **448 s** and **494 s** standalone. The
+previously recorded 346 s (2026-11-23) is below everything measured since;
+treat it as stale. That the *contended* run was the fastest rules contention
+out as the cause of the spread. What does cause it is unexplained; the walk
+stall is the suspect, not an established one. The 900 s limit is chosen with
+that spread in mind.
+
+**`getNProcessors` was a real divergence dressed as a host difference.**
+`base/system_info001` was excluded with the reason "compares with WSL
+`nproc`; Windows kernel counts differently". It failed on native Linux too --
+*expected 8, given 4*. Idris's `idris2_getNProcessors` is
+`sysconf(_SC_NPROCESSORS_ONLN)` on Unix and `GetSystemInfo`'s
+`dwNumberOfProcessors` on Windows: both count **logical** processors. We
+answered `$ProcessorCount`, which counts **physical cores** -- 4 against
+`nproc`'s 8 here. The runtime now reads `/proc/cpuinfo` on Unix and
+`NUMBER_OF_PROCESSORS` on Windows, memoised, with `$ProcessorCount` as the
+fallback (macOS would take it today). **WL fact:** `/proc` files report size
+0, so `Import["/proc/cpuinfo", "Text"]` is unreliable on them; `ReadString`
+is not. The Windows path is **unverified** -- it needs the other machine.
+
+**Two exclusions were Windows-only.** `chez/chez017` (prints `currentDir`)
+and `base/system_info_os001` (expects `os == "unix"`) fail only because the
+Windows machine runs the compiler in WSL and the kernel on Windows. Both pass
+against a native Linux kernel, so they moved to
+**`conformance/exclude-windows.txt`**, applied only when `WOLFRAMSCRIPT` ends
+in `.exe` -- the same test `scripts/run-wl` uses to decide whether a path
+needs converting, so the two cannot disagree about which kernel is in play.
+Excluding them everywhere was hiding two real passes.
+
+**`conformance/baseline.txt` now holds no entries.** Kept rather than deleted,
+so adding one is a visible decision. `prelude/bind001` deliberately stays out
+(it would hide a future real regression there), so it reports as a regression
+on every run -- that is the intent, not noise to be silenced.
+
+**The lesson worth keeping.** Three of the four items here were *recorded
+wrong in this file*: the lever for `json_001`, the reason `system_info001` was
+excluded, and the reason the other two were. Each had been written down once,
+plausibly, and then believed. A line in this file is evidence of what someone
+concluded, not of what is true -- re-measure before building on one.
+
 ### Speed (2026-10-24)
 
 Measured on the three "too slow" conformance tests (scaled-down copies,
@@ -1114,7 +1200,8 @@ wrappers to primitive element types.
 - **No interactive stdin** under `wolframscript -file` (see stdin above).
 - **On the Windows machine, the program runs on Windows, not in WSL.**
   `currentDir` is a Windows path, `prim__os` is `"windows"`, processor
-  count is Windows', WSL environment variables aren't visible, and the
+  count is Windows' (the host's logical processors, which WSL's `nproc`
+  normally reports too), WSL environment variables aren't visible, and the
   kernel's stderr is merged into stdout. None of this applies on native
   Linux, where `prim__os` is `"unix"` (see Toolchain → Linux).
 - **Transcendental functions use WL's implementations**, chez uses C libm;
@@ -1135,16 +1222,19 @@ wrappers to primitive element types.
    behaves). Either map known `C:` names (`idris2_putStr`, …) to runtime
    functions, as chez does, or attach `wolfram:` specs with `%foreign_impl`.
    API facts for this step: [docs/idris-backend-api.md](docs/idris-backend-api.md).
-2. **Runtime library in WL.** The bulk of the work (see below).
+2. ✅ **Done 2026-11-27** — **Runtime library in WL.** The bulk of the work (see below).
    **Progress 2026-10-22:** all primitives, `Double` with IEEE semantics,
    stdin, IORefs/arrays done; 8/8 differential tests pass.
    **Conformance 2026-10-22:** Idris's own test suite runs against us
    (`scripts/conformance.sh`, [docs/conformance.md](docs/conformance.md)):
    **96/108 pass**; after step 4: **97/108**; after the speed work: **97–98/108**; after the op-table dispatch fix (2026-10-30): **99/108** (newints, bind001 now in time); after Data.Buffer (2026-11-01): **103/108**; after processes (2026-11-21): **106/108**, the same 106/108 on native
    Linux (2026-11-23, no regressions); **107/108 after concurrency
-   (2026-11-25)**, `golden001` passing. Remaining: speed (json_001).
-   `prelude/bind001` currently fails on the Linux machine — see "A sporadic
-   stall walking deep expressions" below; a WL behaviour, not ours.
+   (2026-11-25)**, `golden001` passing; **110/111 after the conformance
+   close-out (2026-11-27)**, which is this step done — see "Finishing
+   conformance" below. The denominator grew because three tests excluded as
+   host differences turned out not to be. The one remaining failure,
+   `prelude/bind001`, is a WL behaviour, not ours — see "A sporadic stall
+   walking deep expressions" below.
 3. ✅ **Done 2026-10-24** — **FFI + first wrappers.** Marshalling both
    directions; `Total`, `Map`, `Select`, `Length`, `Sort`. See "FFI
    marshalling".
@@ -1228,10 +1318,14 @@ wrappers to primitive element types.
      strings are skipped; it matches names, so a local `table` is
      coloured too. No Node in WSL: `package_vsix.py` writes the `.vsix`
      zip and manifest itself.
-4. **Runtime gaps:** `Data.Buffer` — done 2026-11-01 (see "Buffers");
-   processes — done 2026-11-21 (see "Processes"); concurrency — done
-   2026-11-25 (see "Concurrency"; `golden001` passes). Left: `json_001`
-   speed (a `DoublePow` fast path, or direct style).
+4. ✅ **Done 2026-11-27** — **Runtime gaps:** `Data.Buffer` — done
+   2026-11-01 (see "Buffers"); processes — done 2026-11-21 (see
+   "Processes"); concurrency — done 2026-11-25 (see "Concurrency";
+   `golden001` passes); `json_001` — done 2026-11-27 (see "Finishing
+   conformance"), and **not by optimising**: it was never slow enough to
+   fail Idris, only our own guard. The `DoublePow` fast path recorded here
+   as a candidate was **wrong for this test** — it calls no `Double`
+   primitive at all.
 5. ✅ **Done 2026-11-27** (see "Wrapper draft generator") —
    **Wrapper draft generator:** given a WL function, read
    `SyntaxInformation`, `Options` and the documentation examples (see
@@ -1244,37 +1338,41 @@ wrappers to primitive element types.
    drafts, never trusted: mined signatures are too narrow and miss
    exactly the facts wrappers exist to state.
 
-**Next up (as of 2026-11-27, after growing the library with the generator).**
-Choices put to the user, not yet decided:
+**Next up (as of 2026-11-27, after finishing conformance).**
+Build steps 1--4 are done; step 5 (grow the wrapper library) is open-ended by
+design. Choices put to the user, not yet decided:
+- **Shareable v0.1** — installable `.paclet` archives and install docs. Linux
+  support landed 2026-11-23 and conformance is closed, so this is the
+  remaining gap between "works on our two machines" and "someone else can try
+  it". Medium effort, no plan mode.
 - **`Wolfram.Parallel`** — real parallelism for **pure** functions, over
   `ParallelMap`: a wrapper, not a runtime change. The measurements under
   "Concurrency" are what rule it in — a pure function shares nothing, so it
   never pays the 13.7 ms a shared access costs, and the precondition is
   visible in the type (`a -> b`, not `a -> IO b`). Unlike concurrency it
-  gives real wall-clock speedup, bounded by `$ProcessorCount` (4 on the
-  Linux machine). Medium effort, no plan mode. Open: amortising the 11 s
-  subkernel launch, getting a `Clo` across the link, and whether Wolfram
+  gives real wall-clock speedup, bounded by the processor count (8 logical
+  on the Linux machine). Medium effort, no plan mode. Open: amortising the
+  11 s subkernel launch, getting a `Clo` across the link, and whether Wolfram
   Engine's free licence allows subkernels (this machine is Professional
   with `$MaxLicenseSubprocesses` `Infinity`) — which matters for shipping.
+  **Offered three times and passed over each time**; listed for completeness,
+  not recommended again unless the user raises it.
+- **Direct style for non-recursive leaf functions** — the deferred
+  performance hook (~1.35 µs per call, est. 1.3–1.5x) and the same hook
+  readable output needs. No longer has a conformance test riding on it (see
+  "Finishing conformance"), so it is now a pure performance choice. High
+  effort, plan mode.
 - Concurrency gaps left deliberately (see "Concurrency"): yields in
   `sleepSec`/`sleepMicro`/`procWait`, which would stop a sleeping thread
   blocking the rest.
-- `json_001` speed — **re-measured on native Linux 2026-11-23: it
-  completes in 346 s with correct output**, so it fails only our own
-  300 s `WOLFDRIS_TIMEOUT`, and by ~15% rather than the ~77% the Windows
-  estimate (~530 s) implied. The earlier "a `DoublePow` fast path alone
-  won't be enough" was reasoning about a ~230 s gap; the gap here is
-  ~46 s, so a modest optimisation could close it, and direct style is no
-  longer the only route. Note the cap is ours, chosen as a runaway guard
-  (the Idris runner has none) — not an Idris requirement — so what the
-  300 s is meant to mean is itself the open question. Decide before
-  optimising.
+- **Verify on the Windows machine.** The `getNProcessors` fix's Windows path
+  (`NUMBER_OF_PROCESSORS`) and `conformance/exclude-windows.txt` were written
+  here and have only been tested against a Linux kernel.
 
 Smaller, noted: notebook exports of ODE solutions (`InterpolatingFunction`
-back to WL), installable `.paclet` archives and Linux/macOS support (for
-a shareable v0.1), readable WL output (still deferred). Rough horizon
-estimated with the user: ~4 sessions to a complete backend, ~10 to
-something shareable, 15–20 to a broad tool.
+back to WL), macOS support, readable WL output (still deferred). Rough
+horizon estimated with the user: ~4 sessions to a complete backend (**met
+2026-11-27**), ~10 to something shareable, 15–20 to a broad tool.
 
 ## The runtime is the bulk of the work
 

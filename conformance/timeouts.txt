@@ -1,0 +1,18 @@
+# Per-test time limits, in seconds, for scripts/conformance.sh.
+#
+# The default limit is a runaway guard, not a performance claim: the Idris
+# runner has no per-test timeout, so a hanging program would block the whole
+# run.  A test that is merely slow -- correct output, finite time -- is not
+# what that guard is for, so it gets its own limit here instead of the guard
+# being loosened for the other hundred-odd tests.
+#
+# Measure before adding a line, and put the measurement in the comment.
+#
+# test                 seconds
+contrib/json_001       900    # Measured on Linux 2026-11-27: 325 s in the
+                              # full run under --threads 4, 448-494 s
+                              # standalone.  Flat CPS call overhead in
+                              # Text.Lexer/Text.Parser, ~134M calls, no hot
+                              # primitive and no Double op at all.  The
+                              # spread is unexplained (the contended run was
+                              # the fastest), so the limit has room for it.

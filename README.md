@@ -157,10 +157,12 @@ Experimental, but substantial and tested:
 
 - **The backend** compiles all of Idris's primitives and runtime model
   (closures, laziness, IORefs, files, IEEE doubles, unlimited recursion
-  depth), files, buffers and processes. It passes **106 of 108** of
-  Idris 2's own test programs run against it (the rest: one needs
-  concurrency, one exceeds the time limit) — see [docs/conformance.md](docs/conformance.md).
-- **20 tests** in `tests/`: differential tests (same output as Idris's
+  depth), files, buffers, processes and concurrency. It passes **110 of
+  111** of Idris 2's own test programs run against it — the one failure is
+  a sporadic Wolfram Language stall when walking deep expressions, which
+  reproduces in pure WL with no Idris involved — see
+  [docs/conformance.md](docs/conformance.md).
+- **23 tests** in `tests/`: differential tests (same output as Idris's
   Chez backend, byte for byte) and golden tests for the wrapper library,
   paclets, symbolic math, data import and differential equations.
 - **Wrapper library** (package `wolfram`): list functions, linear

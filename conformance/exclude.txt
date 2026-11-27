@@ -37,6 +37,3 @@ chez/chez023
 
 # Behaviour we deliberately don't match (see CLAUDE.md "Known limits")
 allbackends/evaluator005   # prints -0.0; WL has no signed zero
-base/system_info001        # compares with WSL nproc; Windows kernel counts differently
-base/system_info_os001     # expects "unix" (WSL); the kernel really runs on Windows
-chez/chez017               # prints currentDir; ours is a Windows path, not the WSL one

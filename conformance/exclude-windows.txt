@@ -1,0 +1,11 @@
+# Excluded only when the Wolfram kernel is the Windows one (the Windows
+# machine runs the compiler in WSL but the kernel on Windows, so the program
+# sees Windows paths and reports os == "windows").  Both of these pass on a
+# native Linux kernel -- verified 2026-11-27 -- so excluding them everywhere
+# would hide two real passes.
+#
+# scripts/conformance.sh applies this list only when WOLFRAMSCRIPT ends in
+# .exe, which is the same test scripts/run-wl uses to decide whether a path
+# needs converting.
+base/system_info_os001     # expects "unix" (WSL's uname); the kernel is Windows
+chez/chez017               # prints currentDir; it is a Windows path, not the WSL one

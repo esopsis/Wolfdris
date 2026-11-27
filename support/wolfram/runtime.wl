@@ -575,7 +575,23 @@ ackUnitAfter[_, k_] := k[unit];
 parkSleeper[us_, k_] := addTimed[us, k, unit, "sleep", 0];
 sleepSec[s_, _, k_] := sleepUs[s*10^6, k];
 sleepMicro[us_, _, k_] := sleepUs[us, k];
-nProcessors[_] := $ProcessorCount;
+(* idris2_getNProcessors is sysconf(_SC_NPROCESSORS_ONLN) on Unix and
+   GetSystemInfo's dwNumberOfProcessors on Windows: both count *logical*
+   processors.  $ProcessorCount counts physical cores -- 4 against nproc's 8
+   on the Linux machine -- so this used to answer a different question from
+   every other backend.  /proc files report size 0, so Import is unreliable
+   on them; ReadString is not.  Memoised, and $ProcessorCount remains the
+   fallback wherever the platform's own count can't be read (macOS, say). *)
+logicalCPUs[] := logicalCPUs[] = Quiet@Module[{n = $Failed},
+  If[$OperatingSystem === "Windows",
+    With[{e = Environment["NUMBER_OF_PROCESSORS"]},
+      If[StringQ[e] && StringMatchQ[e, DigitCharacter ..], n = FromDigits[e]]],
+    With[{t = Check[ReadString["/proc/cpuinfo"], $Failed]},
+      If[StringQ[t],
+        n = Length[StringCases[t,
+              StartOfLine ~~ "processor" ~~ (" " | "\t") .. ~~ ":"]]]]];
+  If[IntegerQ[n] && n > 0, n, $ProcessorCount]];
+nProcessors[_] := logicalCPUs[];
 termSetup[_] := unit;
 termZero[_] := 0;
 

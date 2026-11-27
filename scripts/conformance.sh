@@ -51,11 +51,41 @@ while read -r dir; do
   fi
 done < <(find . -name run -printf '%h\n' | sort)
 grep -vE '^\s*(#|$)' "$repo/conformance/exclude.txt" | awk '{print $1}' | while read -r t; do drop "$t"; done
+# Some tests only fail because the kernel is the Windows one (Windows paths,
+# os == "windows") while the suite runs from WSL. They pass against a native
+# Linux kernel, so excluding them everywhere would hide two real passes. The
+# .exe test is the one scripts/run-wl uses to decide whether a path needs
+# converting, so the two agree about which kernel is in play.
+ws=${WOLFRAMSCRIPT:-$(command -v wolframscript ||
+  echo "/mnt/c/Program Files/Wolfram Research/WolframScript/wolframscript.exe")}
+case "$ws" in
+  *.exe) echo "Windows kernel: applying conformance/exclude-windows.txt"
+         grep -vE '^\s*(#|$)' "$repo/conformance/exclude-windows.txt" \
+           | awk '{print $1}' | while read -r t; do drop "$t"; done ;;
+esac
 echo "tests after pruning: $(find . -name run | wc -l)"
 
 # 3. Build the runner and run it. The Idris runner has no per-test timeout,
-# so a hanging program would block the whole run; cap each one.
+# so a hanging program would block the whole run; cap each one. This is a
+# runaway guard, not a performance claim.
 export WOLFDRIS_TIMEOUT=${WOLFDRIS_TIMEOUT:-300}
+
+# A test that is merely slow -- correct output in finite time -- is not what
+# that guard is for, so it gets its own limit from conformance/timeouts.txt
+# rather than the guard being loosened for every other test. We run from our
+# own copy of the tree, so the limit can simply be prepended to the test's
+# `run` script (none of them has a shebang). An explicit WOLFDRIS_TIMEOUT in
+# the environment overrides the default but not these: a per-test limit is a
+# measured fact about that test, not a preference.
+if [ -f "$repo/conformance/timeouts.txt" ]; then
+  while read -r t secs _; do
+    case "$secs" in ''|*[!0-9]*) echo "timeouts.txt: not a number: $t $secs"; exit 2 ;; esac
+    if [ -f "$t/run" ]; then
+      sed -i "1i export WOLFDRIS_TIMEOUT=$secs" "$t/run"
+      echo "time limit for $t: ${secs}s"
+    fi
+  done < <(grep -vE '^[[:space:]]*(#|$)' "$repo/conformance/timeouts.txt")
+fi
 ( cd "$repo/conformance" && idris2 --build runner.ipkg > /dev/null ) || exit 1
 args=("$repo/scripts/wolfdris" --cg wolfram --timing --threads "$threads" --failure-file "$work/failures")
 [ -n "$only" ] && args+=(--only "$only")

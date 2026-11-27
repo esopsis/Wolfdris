@@ -1,6 +1,16 @@
 # Idris 2 tests expected to FAIL under wolfram (scripts/conformance.sh compares against this).
-# 2026-11-25: 107/108 pass (concurrency done; golden001 now passes).
+# 2026-11-27: 110/111 pass. No test is expected to fail any more; this file
+# is deliberately empty of entries rather than deleted, so that adding one
+# is a visible decision.
 # Buckets in docs/conformance.md.
+#
+# contrib/json_001 was the last entry. It always produced correct output;
+# it only exceeded the 300 s runaway guard, which was never a performance
+# claim. It now has its own measured limit in conformance/timeouts.txt and
+# passes (325 s in the full run under --threads 4, 448-494 s standalone).
+# That the contended run was the fastest rules contention out as the cause
+# of the spread; what does cause it is unexplained, and the walk stall
+# below is the suspect, not an established one.
 #
 # prelude/bind001 is deliberately NOT listed, though it currently fails on
 # the Linux machine. The cause is a sporadic Wolfram Language stall when
@@ -8,4 +18,3 @@
 # pure-WL reproduction in docs/repro-walk-stall.wl. See "A sporadic stall
 # walking deep expressions" in CLAUDE.md. Listing it here would hide a
 # future real regression in that test, so it stays out.
-contrib/json_001
