@@ -73,3 +73,36 @@ roots cs
     = if last cs == 0
          then Nothing
          else Just (withLengthOf "roots" (init cs) (fromWL (prim__roots (toWL (toList cs)))))
+
+-- ---------------------------------------------------------------------------
+-- From mined drafts (scripts/wrapper-draft.sh). `Transpose`'s draft was
+-- refused: its documentation examples are mostly symbolic, so too few
+-- observations mapped to Idris types to infer a signature from.
+
+%foreign "wolfram:Transpose"
+prim__transpose : WLExpr -> WLExpr
+
+%foreign "wolfram:MatrixRank"
+prim__matrixRank : WLExpr -> WLExpr
+
+%foreign "wolfram:Norm"
+prim__norm : WLExpr -> WLExpr
+
+||| The transpose (`Transpose`). At least one row, so both dimensions of
+||| the result have a witness to check the length against.
+export
+wlTranspose : Matrix (S m) n -> Matrix n (S m)
+wlTranspose a
+    = map (withLengthOf "wlTranspose" a)
+          (withLengthOf "wlTranspose" (head a)
+             (fromWL (prim__transpose (toWL (rows a)))))
+
+||| The rank (`MatrixRank`), which is at most the smaller dimension.
+export
+matrixRank : Matrix (S m) (S n) -> Nat
+matrixRank a = fromWL (prim__matrixRank (toWL (rows a)))
+
+||| The Euclidean norm of a non-empty vector (`Norm`).
+export
+norm : Vect (S n) Double -> Double
+norm v = fromWL (prim__norm (toWL (toList v)))

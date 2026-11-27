@@ -9,6 +9,8 @@ modules = Wolfram
         , Wolfram.FFI
         , Wolfram.List
         , Wolfram.LinAlg
+        , Wolfram.Stats
+        , Wolfram.NumberTheory
         , Wolfram.Export
         , Wolfram.Symbolic
         , Wolfram.Symbolic.Unsafe

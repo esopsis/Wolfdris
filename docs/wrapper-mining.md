@@ -109,3 +109,35 @@ example is exactly inconsistent (WL returns nothing) but solvable
 approximately — so the `Double` draft answers `Just …` where WL answered
 nothing. Those observations are recorded as evidence, commented out, rather
 than run.
+
+## Running it on functions nobody chose (2026-11-27)
+
+The calibration above re-derived wrappers we had already written by hand. That
+proves the generator reproduces known answers; it says nothing about functions
+nobody had thought about. Running it over 14 unwrapped functions found seven
+bugs, all recorded in CLAUDE.md under "Growing the library with the
+generator". The three that matter for anyone mining WL:
+
+- **An `Abort[]` from a documentation example escapes `TimeConstrained` *and*
+  `Quiet`.** `StringSplit`'s examples call `ImportString[…, "CSV"]`, which
+  aborts on this machine; the script ends with `$Aborted` and every
+  observation already gathered is lost. `CheckAbort` per cell is mandatory,
+  not defensive. Note the side-effect skip list named `Import` but not
+  `ImportString`, so enumerating risky symbols is not a substitute.
+- **`MachineNumberQ` matters.** `MatrixRank`'s `PossibleIssues` example is a
+  24-digit matrix whose last entry is `9.00000000000000000001`: rank 3 at
+  that precision, rank 2 in machine reals. A `typeOf` that calls both `Real`
+  loses exactly the distinction the example exists to show, and the draft is
+  then tested against an answer it cannot give.
+- **A matrix whose rows differ does not summarise as a nested leaf type.**
+  It comes out as `List[List[Integer]|List[Integer|Rational]]`, with the
+  union at row level, so any parser that expects `List[...[leaf]]` returns
+  nothing for it. Treating that "unknown" as benign is what ran an exact
+  Hilbert matrix against a Double wrapper.
+
+**And the structural limit, which is not a bug.** Self-verification cannot
+catch a draft inferred from too little evidence, because the observations it
+is tested against are the same ones it was inferred from. `Transpose` drafted
+a flat result for a function that nests, from the only two mappable
+observations it had, and its generated test passed. The answer is a minimum
+evidence count, not a better test.

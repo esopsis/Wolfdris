@@ -60,7 +60,14 @@ nondetQ[held_] := ! FreeQ[held, Alternatives @@ Symbol /@
 
 typeOf[e_] := Which[
   MatchQ[e, _Integer], "Integer",
-  MatchQ[e, _Real], "Real",
+  (* A bignum real is NOT a Double. WL's MatrixRank PossibleIssues example
+     is a 24-digit matrix whose last entry is 9.00000000000000000001, which
+     has rank 3 at that precision and rank 2 as machine reals -- the whole
+     point of the example. Calling both "Real" hid that, and the draft was
+     then tested against an answer it cannot give. "BigReal" does not parse
+     as an Idris scalar, so such an observation is reported, never drafted
+     from and never run as a test. *)
+  MatchQ[e, _Real], If[MachineNumberQ[e], "Real", "BigReal"],
   MatchQ[e, _Rational], "Rational",
   MatchQ[e, _Complex], "Complex",
   MatchQ[e, _String], "String",
@@ -187,12 +194,23 @@ mine[name_] := Module[{f = Symbol["System`" <> name], cells, obs = {}, holds},
        (* heldArgs is an inert marker, like timedOut: a function that holds
           its arguments must not have them evaluated separately, so only the
           arity is recorded.  Everything downstream tests ListQ[args]. *)
+       (* CheckAbort: an Abort[] raised by an example escapes both
+          TimeConstrained and Quiet, so without it one pathological cell
+          ends the whole script with $Aborted and every observation already
+          gathered is lost.  StringSplit's examples call
+          ImportString[..., "CSV"], which aborts on this machine; that cost
+          all 23 of its observations.  An aborted cell takes the same inert
+          marker as one that timed out: both mean "this produced no value". *)
        If[isCall && ! holds,
-         args = Table[Quiet@TimeConstrained[ah[[i]], cellTime, timedOut],
-                      {i, Length[ah]}];
-         {res, ms} = withMessages[Quiet@TimeConstrained[f @@ args, cellTime, timedOut]],
+         args = Table[CheckAbort[
+                        Quiet@TimeConstrained[ah[[i]], cellTime, timedOut],
+                        timedOut], {i, Length[ah]}];
+         {res, ms} = withMessages[CheckAbort[
+            Quiet@TimeConstrained[f @@ args, cellTime, timedOut], timedOut]],
          args = heldArgs;
-         {res, ms} = withMessages[Quiet@TimeConstrained[ReleaseHold[held], cellTime, timedOut]]];
+         {res, ms} = withMessages[CheckAbort[
+            Quiet@TimeConstrained[ReleaseHold[held], cellTime, timedOut],
+            timedOut]]];
        AppendTo[prior, res];
        If[isCall,
         (* Trap 4: head alone is not enough, and for a head whose normal

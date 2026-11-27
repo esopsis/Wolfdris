@@ -884,6 +884,116 @@ exporting/writing/process/network symbols and skips the `Applications`,
 `InteractiveExamples` and `NeatExamples` sections; verified that a full
 mining run leaves `git status` clean.
 
+### Growing the library with the generator (2026-11-27)
+
+Plan item 5, continued: ran `scripts/wrapper-draft.sh` over 14 functions the
+library did not wrap, reviewed every draft, and promoted **14 wrappers** with
+the dependent facts added by hand. New modules `Wolfram.Stats` and
+`Wolfram.NumberTheory`; additions to `Wolfram.List` and `Wolfram.LinAlg`; both
+registered in `Wolfram.idr` and `wolfram.ipkg`. Test: `tests/wrappers2`
+(golden, 41 lines), which checks against the Idris equivalent wherever one
+exists (`wlTranspose` vs `Data.Vect.transpose`, `wlUnion` vs `sort . nub`,
+`primeQ` vs trial division, `factorInteger` by reconstructing the product) so
+a wrong wrapper fails instead of being enshrined.
+
+| Promoted | Type | What the draft could not know |
+|---|---|---|
+| `differences` | `WLNum a => Vect (S n) a -> Vect n a` | that the length always drops by exactly one |
+| `wlTranspose` | `Matrix (S m) n -> Matrix n (S m)` | the whole signature — not drafted |
+| `matrixRank` | `Matrix (S m) (S n) -> Nat` | non-empty |
+| `norm` | `Vect (S n) Double -> Double` | non-empty |
+| `wlUnion` | `WLNum a => List a -> List a -> List a` | that the result order restricts the element type |
+| `tally` | `Marshal a => List a -> List (a, Nat)` | pairs — not drafted |
+| `wlPartition` | `(k : Nat) -> List a -> List (Vect k a)` | that every block has exactly k — not drafted |
+| `variance`, `standardDeviation` | `Vect (S (S n)) Double -> Double` | at least two values |
+| `correlation` | `Vect (S (S n)) D -> Vect (S (S n)) D -> Double` | equal lengths, at least two — not drafted |
+| `quantile` | `Vect (S n) Double -> Double -> Maybe Double` | non-empty; the `Maybe` is only for q outside [0, 1] |
+| `primeQ`, `divisors`, `factorInteger` | `Integer -> …` | — (drafted correctly) |
+
+Naming followed the convention: `wlTranspose`, `wlUnion`, `wlPartition` carry
+the prefix because `transpose`, `union` and `partition` are declared in
+`Data.Vect`/`Data.List`; the other ten names are free. `Mean` was **not**
+wrapped again — `Wolfram.Data.mean` already covers it, and two wrappers for
+one WL function in two modules is the kind of thing that makes a library
+confusing.
+
+**The dependent type is what removes the `Maybe`.** Drafts proposed `Maybe`
+for `Norm`, `Quantile`, `StandardDeviation`, `Correlation` and `Transpose`. In
+four of the five the non-evaluating observations carried **no** genuine-failure
+message, because they are the short or ragged inputs — `StandardDeviation`
+4/44, `Correlation` 1/8, `Transpose` 3/9 — which a `Vect`-typed signature
+excludes outright. Only `Quantile` keeps its `Maybe`, for q outside [0, 1]
+(`Quantile::nquan`), which no length type can carry. That is the project's
+thesis in one measurement, and it is the reason to read a draft's evidence
+rather than its signature.
+
+**Self-verification cannot catch a thin-evidence draft.** `Transpose` drafted
+`List (List Integer) -> Maybe (List Double)` — a flat result for a function
+that nests — and **its generated test passed**, because the only two fully
+mappable observations were the two degenerate ones it had inferred from (a
+flat list, and `{{}}` to `{}`). The inference set and the test set are the
+same data, so no amount of running the test would have found it. The fix is
+an evidence threshold, not a better test: a position is not drafted from
+fewer than 3 fully mappable observations at the chosen arity. Cost, measured:
+the generator now refuses 6 of 18 functions (`Transpose`, `Partition`,
+`Tally`, `Correlation`, `Select`, `Reverse`) where it previously drafted
+confidently. `Reverse` has 0 of 4 mappable because its examples are symbolic
+(`Reverse[{a, b, c}]`); `Partition` 0 of 17. Refusing is the right trade — a
+wrong draft silently invalidates every proof built on it — and each report
+names the evidence that is missing.
+
+**Seven generator bugs this exposed**, none of them visible in the original
+calibration against our own hand-written wrappers. That calibration only
+proved the generator reproduces answers we already had; these are what showed
+up on functions nobody had thought about.
+
+| Bug | Symptom | Fix |
+|---|---|---|
+| One aborting doc example loses the whole run | `StringSplit`'s examples call `ImportString[…, "CSV"]`, which **aborts**; the abort escapes both `TimeConstrained` and `Quiet`, the script printed `$Aborted` and all 23 already-gathered observations were thrown away | `CheckAbort` per cell in `mine-wrapper.wl`; an aborted cell takes the same inert marker as a timed-out one. `StringSplit` now mines and verifies on 4 observations |
+| `Boole` on the `fromWL` path | `ERROR: fromWL: expected Bool, got 1`. CLAUDE.md's rule that a Bool foreign must give 0/1 applies to a `%foreign` whose Idris return type **is** `Bool`; a draft returns `WLExpr`, and `conv[dBool[], True] := 1` already converts, so `Boole` pre-converted and `fromWL` rejected it | the spec is always the plain function. `PrimeQ` went from a crash to 16 verified observations |
+| Widening an **argument** to Double | `FactorInteger` takes integers and rationals and does not evaluate on a real, so a position widened from `{Integer, Rational}` drafted `Double` and the test called `FactorInteger[0.375]` | widening is asymmetric: a **result** widens to Double (`fromWL` accepts exact integers and rationals), an **argument** only when a `Real` was actually observed there. 13 verified observations |
+| Python float repr is not an Idris literal | `1e-10` → "Undefined name e", so `MatrixRank`'s test did not compile | `dlit`: the mantissa always carries a `.` |
+| A bignum real is not a Double | `MatrixRank`'s `PossibleIssues` example is a 24-digit matrix whose last entry is `9.00000000000000000001` — rank 3 at that precision, rank 2 as machine reals, which is the entire point of the example. `typeOf` called both `Real` | `typeOf` gives `BigReal` for a non-`MachineNumberQ` real, which does not parse as an Idris scalar, so such an observation is reported but never drafted from or run |
+| An unparseable input shape counted as "not widened" | a matrix whose rows differ summarises as `List[List[Integer]|List[Integer|Rational]]` — the union is at row level, not leaf level, so `parse_shape` returns None and the old `if sh and …` fell through, running WL's exact Hilbert matrix against a Double wrapper | unknown means "not a test" |
+| `concrete` compared unlike with unlike | the exactness check called `concrete(…)` while the position's base was inferred with `arg=True` | both use `arg=True` |
+
+Net effect on the 14: before, 8 self-verified (one of them, `Transpose`,
+silently wrong), 2 drafted but with no qualifying test, 2 mismatches, 1 test
+that did not compile and 1 mining run lost entirely. After: **10
+self-verified, 4 correctly refused, 0 mismatches, 0 failures**. Observation
+counts fell as the exclusions tightened (`Norm` 2→1, `StandardDeviation` 8→7, `Sort` 9→4): fewer tests, but
+every remaining one is a genuine cross-check rather than a replay WL's own
+answer cannot survive. Counts were already documented as unstable — calibrate
+on the drafted type.
+
+**One honest-accounting note.** `MatrixRank`'s mismatch was chased through
+three wrong hypotheses (rationals, then unparseable shapes, then precision)
+before the real cause showed up in WL's own example text. Each hypothesis was
+a real bug and each fix stands, but the lesson is to read the mined `src` of
+the failing observation first, not the inference code.
+
+**WL facts found here** (15.0.1, Linux):
+- `Divisors[0]` is **unevaluated** (0 has infinitely many divisors), so
+  `divisors : Integer -> Maybe (List Integer)` and `fromWLMaybe`'s shape
+  check gives `Nothing` with no hand-written guard — the "unevaluated means
+  Nothing" convention doing its job.
+- `FactorInteger[0]` is `{{0, 1}}` and `FactorInteger[1]` is `{{1, 1}}`, both
+  perfectly representable, so `factorInteger` is total and unguarded. An
+  earlier guard returning `[]` for 0 was inventing an answer WL does give.
+- `Norm[{}]` is unevaluated (`Norm::nvm`), which is what `Vect (S n)` states.
+- `Tally` returns `{{elem, count}, …}` and a WL two-element list **is** an
+  Idris pair (`conv[dPair[d1_, d2_], {a_, b_}]`), so `List (a, Nat)` needs no
+  glue.
+- `Partition[list, k]` drops the remainder, so every block has exactly k
+  elements; `Partition[{1,2}, 4]` is `{}`.
+- `Union` takes no ordering function, unlike `Sort`, so the polymorphic trap
+  cannot be dodged by passing Idris `compare` in — the element type is
+  restricted to `WLNum` instead.
+
+**Drafted, verified, not promoted:** `stringSplit : String -> String ->
+List String` (4 observations). It has no natural home yet — a one-function
+`Wolfram.Text` is thin — so it is left in `build/drafts/StringSplit/`.
+
 ### Speed (2026-10-24)
 
 Measured on the three "too slow" conformance tests (scaled-down copies,
@@ -1059,6 +1169,10 @@ wrappers to primitive element types.
    mines a WL function and writes a self-verifying draft wrapper plus a
    test, calibrated against the wrappers we wrote by hand (see "Wrapper
    draft generator").
+   **Library growth 2026-11-27:** 14 wrappers promoted from mined drafts
+   (`Wolfram.Stats`, `Wolfram.NumberTheory`, additions to `Wolfram.List`
+   and `Wolfram.LinAlg`), `tests/wrappers2`, and seven generator bugs the
+   batch exposed (see "Growing the library with the generator").
 
 ### Plan (agreed with the user, 2026-10-30), in order
 
@@ -1130,7 +1244,7 @@ wrappers to primitive element types.
    drafts, never trusted: mined signatures are too narrow and miss
    exactly the facts wrappers exist to state.
 
-**Next up (as of 2026-11-27, after the wrapper draft generator).**
+**Next up (as of 2026-11-27, after growing the library with the generator).**
 Choices put to the user, not yet decided:
 - **`Wolfram.Parallel`** — real parallelism for **pure** functions, over
   `ParallelMap`: a wrapper, not a runtime change. The measurements under

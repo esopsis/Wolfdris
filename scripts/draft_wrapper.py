@@ -102,18 +102,27 @@ def leaf_class(leaves):
     return None
 
 
-def concrete(leaves):
+def concrete(leaves, arg=False):
     """One Idris type for a homogeneous leaf set.
 
-    Widening to Double is safe: verified that `fromWL` for Double accepts
+    Widening to Double is safe for a RESULT: `fromWL` for Double accepts
     exact WL integers ({1,2,3} -> [1.0,2.0,3.0]) and exact rationals
-    ({3/14,5/28} -> [0.214...,0.178...]). Rational has no Marshal instance,
-    so there is nowhere narrower for it to go.
+    ({3/14,5/28} -> [0.214...,0.178...]), and Rational has no Marshal
+    instance, so there is nowhere narrower for it to go.
+
+    It is NOT safe for an ARGUMENT, where it changes which calls are legal.
+    FactorInteger takes integers and rationals and does not evaluate on a
+    real, so widening {Integer, Rational} there drafted `Double` and the
+    generated test called FactorInteger[0.375] -- which came back
+    unevaluated, as `fromWL: expected List (List Integer), got
+    FactorInteger[0.375]`. An argument widens only when a Real was actually
+    observed in that position, i.e. when the function was shown to accept
+    one.
     """
     if leaves == {"Integer"}:
         return "Integer"
     if leaves <= NUMERIC:
-        return "Double"
+        return "Integer" if arg and "Real" not in leaves else "Double"
     return SCALAR.get(next(iter(leaves))) if len(leaves) == 1 else None
 
 
@@ -123,7 +132,7 @@ def wrap(base, depth):
     return base
 
 
-def infer(summaries):
+def infer(summaries, arg=False):
     """Infer one position from every summary seen there.
 
     Returns a dict: ty (an Idris type, "a" if polymorphic, or None),
@@ -151,7 +160,7 @@ def infer(summaries):
                     unmappable=unmappable,
                     note=f"polymorphic: saw {', '.join(sorted(classes))}")
     leaves = set().union(*[good[t][1] for t in at_depth]) if at_depth else set()
-    base = concrete(leaves)
+    base = concrete(leaves, arg)
     if base is None:
         return dict(ty=None, poly=False, depth=depth, classes=classes,
                     base=None, callback=callback, unmappable=unmappable,
@@ -168,7 +177,7 @@ def infer(summaries):
 # more often than the plain form, but the comparator is a WL function and
 # callbacks are out of scope for a draft.
 def positions(cands):
-    return [infer([o["in"][i] for o in cands if i < len(o["in"])])
+    return [infer([o["in"][i] for o in cands if i < len(o["in"])], arg=True)
             for i in range(cands[0]["arity"])]
 
 
@@ -201,6 +210,17 @@ maybe = bool(fails)
 poly = any(p["poly"] for p in arg_info) or out_info["poly"]
 usable_sig = result is not None and all(t is not None for t in arg_types)
 
+# A signature inferred from one or two observations is a guess, and
+# self-verification CANNOT catch it: the observations the draft is tested
+# against are the same ones it was inferred from. Transpose drafted a flat
+# `List Double` result from exactly 2 fully mappable observations -- both
+# degenerate (a flat list, and {{}} -> {}) -- and its generated test passed.
+MIN_EVIDENCE = 3
+mappable = [o for o in at_arity
+            if o["out"] not in FAILED and parse_shape(o["out"])
+            and all(parse_shape(t) for t in o["in"])]
+thin_evidence = len(mappable) < MIN_EVIDENCE
+
 # A function whose results carry its own head (Quantity[3, "Meters"], Rule,
 # Interval) cannot be read from outside: an unevaluated call and a normal
 # result are the same shape, so "did not evaluate" means nothing for it and
@@ -213,10 +233,17 @@ if self_headed or (fails and not genuine and not domain_only
     maybe, usable_sig = False, False
 else:
     ambiguous_head = False
+if thin_evidence:
+    usable_sig = False
 
-# Bool results must come back as 0/1 -- a foreign returning WL True gives
-# "unmatched case" later (CLAUDE.md, Symbolic section) -- so the spec changes.
-spec = f"wolfram:(Boole[{wl}[##]] &)" if result == "Bool" else f"wolfram:{wl}"
+# CLAUDE.md's rule that a Bool-returning foreign must give 0/1 (Boole[...])
+# is about a %foreign whose Idris return type IS Bool, which bypasses the
+# marshalling. A draft returns WLExpr and converts with fromWL, and the
+# runtime's `conv[dBool[], True] := 1` already does that conversion -- so
+# wrapping in Boole pre-converts to 1 and fromWL then rejects it:
+#   ERROR: fromWL: expected Bool, got 1
+# (what PrimeQ's generated test did). The spec is always the plain function.
+spec = f"wolfram:{wl}"
 
 # ------------------------------------------------- the length relation
 # Vect is justified only where the result matched an argument's length in
@@ -251,17 +278,55 @@ for i in range(arity):
         vect_note = (f"argument {i + 1}: same length in only {len(same)}/"
                      f"{len(verdicts)} observations, so no Vect claim")
     else:
-        vect_note = (f"argument {i + 1}: the length always differs "
-                     f"(e.g. {verdicts[0]}) -- that is the `select` shape, "
-                     f"(p ** Vect p a), not Vect n")
+        # A length that always differs by the same amount is a dependent
+        # fact worth stating exactly. Differences is Vect (S n) a -> Vect n a,
+        # which the old "that is the `select` shape" note sent the reviewer
+        # away from. No Vect variant is emitted -- the offset is not the
+        # same-length claim the variant encodes -- but the note names the
+        # type. A constant offset counts only over several input lengths.
+        pairs = [tuple(int(d) for d in re.findall(r"-?\d+", v)) for v in verdicts]
+        pairs = [q for q in pairs if len(q) == 2]
+        deltas = {b - a for a, b in pairs}
+        ins = {a for a, _ in pairs}
+        if len(deltas) == 1 and len(pairs) >= 3 and len(ins) >= 2:
+            c = deltas.pop()
+            sign = "+" if c > 0 else "-"
+            vect_note = (f"argument {i + 1}: the result is always its length "
+                         f"{sign} {abs(c)}, in {len(pairs)} observations over "
+                         f"{len(ins)} distinct lengths {sorted(ins)} -- a "
+                         f"constant offset, so state it exactly in the type "
+                         + ("(Vect (S n) a -> Vect n a)" if c == -1 else
+                            f"(an offset of {sign}{abs(c)})")
+                         + ", not as the `select` shape")
+        else:
+            vect_note = (f"argument {i + 1}: the length always differs "
+                         f"(e.g. {verdicts[0]}) -- that is the `select` shape, "
+                         f"(p ** Vect p a), not Vect n")
 
 # ------------------------------------------------------- Idris literals
+def dlit(x):
+    """A float as a literal Idris accepts: the mantissa always carries a `.`.
+
+    Python's repr gives `1e-10`, which Idris rejects with "Undefined name e"
+    (CLAUDE.md's test-writing note: float literals need a `.`, `1.0e9` not
+    `1e9`). This is what stopped MatrixRank's generated test compiling.
+    Infinities and NaN have no Idris literal at all.
+    """
+    t = repr(float(x))
+    if t in ("inf", "-inf", "nan"):
+        return None
+    if "e" in t:
+        m, _, e = t.partition("e")
+        return (m if "." in m else m + ".0") + "e" + e
+    return t if "." in t else t + ".0"
+
+
 def lit(v, ty):
     """A mined value as an Idris literal of type `ty`, or None if it can't be."""
     if ty == "Integer":
         return str(v) if isinstance(v, int) and not isinstance(v, bool) else None
     if ty == "Double":
-        return (f"{float(v)!r}" if isinstance(v, (int, float))
+        return (dlit(v) if isinstance(v, (int, float))
                 and not isinstance(v, bool) else None)
     if ty == "String":
         return ('"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -386,6 +451,13 @@ if maybe:
                   "unnecessary here. Review.")
 else:
     ev.append(f"=> not Maybe: all {len(at_arity)} observations evaluated")
+if thin_evidence:
+    ev.insert(0, f"NOT DRAFTED: only {len(mappable)} of {len(at_arity)} "
+                 f"observations at this arity had every position mappable, "
+                 f"which is too thin to infer a signature from. Note the "
+                 f"generated test could not have caught a mistake here: it "
+                 f"would be checked against the same few observations the "
+                 f"signature was inferred from.")
 if ambiguous_head:
     ev.insert(0, f"NOT CONCLUDED: {self_headed or len(fails)} of {len(at_arity)} "
                  f"results carry `{wl}`'s own head, so an unevaluated call and "
@@ -445,6 +517,11 @@ if usable_sig:
                   f"-- {name}' : {constraint}"
                   + " -> ".join(vargs + [f"Maybe ({vres})" if maybe else vres]),
                   f"-- {name}' {args} = {body}({conv} (prim__{name} {convs}))", ""]
+elif thin_evidence:
+    lines += ["-- NOT DRAFTED, and deliberately not exported: too few",
+              "-- observations had every position mappable (see the note",
+              "-- above). The %foreign is still right, so a hand-written",
+              "-- wrapper can build on it.", ""]
 elif ambiguous_head:
     lines += ["-- NOT DRAFTED, and deliberately not exported: see the first",
               "-- note above. The %foreign is still right, so a hand-written",
@@ -510,7 +587,21 @@ for o in at_arity:
         if pi.get("base") is None or i >= len(o["in"]):
             continue
         sh = parse_shape(o["in"][i])
-        if sh and sh[1] and concrete(sh[1]) != pi["base"]:
+        if sh is None or not sh[1]:
+            # The summary did not parse at all -- a matrix whose rows have
+            # different summaries comes out as
+            # List[List[Integer]|List[Integer|Rational]], where the union is
+            # at row level, not leaf level. We cannot tell whether replaying
+            # it changes the arithmetic, so it does not qualify as a test.
+            # Treating "unknown" as "not widened" is what ran MatrixRank's
+            # exact Hilbert matrix against a Double wrapper.
+            widened = True
+            continue
+        # arg=True, to compare like with like: pi["base"] was inferred that
+        # way. It also makes an exact RATIONAL count as widened against a
+        # drafted Double, which it must -- MatrixRank of an exact 1/10^20
+        # entry is rank 3 and of the same matrix in machine reals it is 2.
+        if concrete(sh[1], arg=True) != pi["base"]:
             widened = True
     if o["out"] in FAILED:
         if not maybe:
@@ -585,7 +676,10 @@ for reason, n in rejected.most_common():
 
 # ----------------------------------------------------------- the report
 sig = (f"{name} : {constraint}" + " -> ".join(arg_types + [full_result])
-       if usable_sig else "-- not drafted: no Marshal instance covers every position")
+       if usable_sig else
+       f"-- not drafted: only {len(mappable)} observation(s) mapped fully"
+       if thin_evidence else
+       "-- not drafted: no Marshal instance covers every position")
 rep = [f"# Draft wrapper for `{wl}`", "",
        f"WL {data['wlVersion']} | {len(allobs)} observations mined, {len(obs)} "
        f"usable | attributes: {', '.join(data['attributes']) or 'none'}", "",
