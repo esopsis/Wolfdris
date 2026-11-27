@@ -767,6 +767,123 @@ sixth of attempts (about 9 stalls in ~55 walks, WL 15.0.1, Linux).
   `ClearSystemCache[]` and `Share[]` were tried but not on a stalled walk,
   so they are untested rather than ruled out.
 
+### Wrapper draft generator (2026-11-27)
+
+Plan item 5. Given a WL function name, mine it and write a **draft** wrapper
+with the evidence behind every claim, so the mechanical part of adding a
+wrapper is free and the human spends their time on the dependent facts.
+
+```bash
+scripts/wrapper-draft.sh LinearSolve            # -> build/drafts/LinearSolve/
+scripts/wrapper-draft.sh Sort --no-run          # skip compiling the test
+```
+
+Three files, one per job, following `profile.sh` + `profile-prologue.wl`:
+- **`scripts/mine-wrapper.wl`** — reads `SyntaxInformation`, `Options`,
+  `Attributes` and the documentation examples, runs the examples, writes
+  `observations.json`. Takes `WRAPPER_FN`/`WRAPPER_OUT` from the
+  environment, because `wolframscript` drops `-`-leading script arguments.
+- **`scripts/draft_wrapper.py`** — stdlib-only renderer (the
+  `editor/vscode/gen_names.py` style): `Draft/<Name>.idr`, `Main.idr`,
+  `expected`, `report.md`.
+- **`scripts/wrapper-draft.sh`** — mine, draft, `idris2 --check`, then
+  compile and run the generated test. Invoked through `scripts/run-wl`, so
+  the `WOLFRAMSCRIPT` detection is not copied a fourth time.
+
+**Decisions (with the user):**
+- **Drafts are self-verifying.** Nearly free: typecheck 0.9 s, compile
+  0.9 s, kernel 3.5 s. A draft that only looks plausible is worth much less
+  than one that has been run.
+- **Output is `build/drafts/<Name>/`**, already covered by the `build/`
+  gitignore rule, and the module is `Draft.<Name>`, never `Wolfram.<Name>`.
+  So an unreviewed wrapper cannot be committed, cannot shadow a real module,
+  and promoting it means editing the module header. The script also refuses
+  to write under `lib/`, `src/` or `tests/`. This is the "trusted base is
+  large" warning taken seriously.
+- **`List` is drafted; a `Vect` variant is emitted commented out** when the
+  result matched an argument's length in *every* observation, over at least
+  3 observations and 2 distinct lengths, with the counts beside it. A mined
+  length coincidence is not a proof.
+
+**Calibration — the only real test of the idea.** Re-derive the wrappers we
+already wrote by hand, and compare *types*, never counts (counts are not
+stable: `Total` gave 29, then 25, then 21 after the section filter):
+
+| | drafted | hand-written | agrees? |
+|---|---|---|---|
+| `LinearSolve` | `List (List Double) -> List Double -> Maybe (List Double)` | `Matrix n n -> Vect n Double -> Maybe (Vect n Double)` | yes, modulo exactly the dependent facts |
+| `Sort` | `Marshal a => List a -> List a`, plus a commented `Vect n a -> Vect n a` | `(Ord a, Marshal a) => Vect n a -> Vect n a` | yes; only `Ord a` is missing, and the evidence line says to add it |
+| `Select` | NOT DRAFTED (argument 2 is a WL function) | `(a -> Bool) -> Vect n a -> (p ** Vect p a)` | correctly refuses; callbacks are out of scope |
+
+The three discriminations all come from mined evidence alone: `LinearSolve`
+gets `Maybe` from 2 observations carrying `LinearSolve::nosol`; `Sort` does
+not, and its length is preserved 9/9 over lengths {4, 6, 10}; `Select`'s
+length always differs, which is the `(p ** Vect p a)` shape.
+
+**Design points that mattered:**
+- **Structure and leaf type are inferred separately.** Taking the single
+  commonest type summary per position gave `LinearSolve` the signature
+  `List (List Integer) -> ... -> Maybe (List Integer)` — and an integer
+  matrix makes `LinearSolve` return **rationals**, so that draft would have
+  crashed `fromWL` at run time. Structure comes from the commonest nesting
+  depth, the leaf type from every leaf seen at that depth.
+- **Widening to `Double` is safe**, and verified: `fromWL` for `Double`
+  accepts exact WL integers (`{1,2,3}` → `[1.0, 2.0, 3.0]`) and exact
+  rationals (`{3/14, 5/28}` → `[0.214…, 0.178…]`). `Rational` has no
+  `Marshal` instance, so it has nowhere narrower to go.
+- **Different scalar families at one position mean polymorphism, not a
+  mixed type.** `Sort` over integers and over strings is `Marshal a =>
+  List a -> List a`, which is how `wlSort`/`select` are already written.
+- **The arity drafted is the best-supported one all of whose positions
+  map**, not the commonest. `Sort`'s examples use the 2-argument comparator
+  form slightly more often (15 vs 12), but the comparator is a WL function.
+- **Messages are classified.** An argument-domain message
+  (`LinearSolve::matrix`, `Sort::normal`) reports a call the Idris type
+  statically excludes, so it is *not* evidence of partiality; a
+  genuine-failure message (`::nosol`) is. Both counts are printed, `Maybe`
+  is drafted conservatively from any failure, and a `Maybe` with no
+  genuine-failure evidence carries a WARNING (which is what `Accumulate`
+  and `Variance` get).
+- **A self-headed function is not concluded about.** `Quantity[3, "Meters"]`
+  has head `Quantity` and arguments equal to its input, so an unevaluated
+  call and an ordinary result are indistinguishable from outside: 14 of 25
+  `Quantity` observations looked unevaluated and every one was a good
+  result. Such a function is reported and nothing is drafted.
+- **"The examples as tests" is honest about what qualifies.** Each test line
+  compares the draft against WL's *own* observed answer, so `expected` is
+  just `True` and byte-exact `Double` formatting never arises; a `False` is
+  a real finding. Doubles are compared with a tolerance. An observation that
+  used exact arithmetic where the draft uses `Double` is recorded commented
+  out, not run — for a singular or underdetermined system the two genuinely
+  disagree, and one `LinearSolve` example is exactly inconsistent (WL
+  returns nothing) but solvable approximately, so the draft answers
+  `Just …`. The generated test imports `Wolfram.FFI`, not `Wolfram`:
+  the whole library would bring its own wrapper of the same function into
+  scope and make the call ambiguous.
+
+**Limits, measured:**
+- **`WolframLanguageData` can hit the network.** For an uncached function it
+  downloads ("Downloading data for type WolframLanguageSymbol"), repeatedly
+  — `Variance` took minutes for this reason while `LinearSolve` mined in
+  ~1.4 s. Mining is not reliably offline.
+- Callbacks, `Assoc`/record types, options as Idris parameters, handle types
+  and batch mode are all out of scope; each is reported rather than guessed.
+- `Compile`TypeEnvironment` is still not harvested
+  ([docs/wrapper-mining.md](docs/wrapper-mining.md)).
+
+**WL facts found here** are in
+[docs/wrapper-mining.md](docs/wrapper-mining.md) under "Verified mechanics":
+five traps that each silently produced wrong observations, the worst being
+that **`%` does not work under `wolframscript -file`** (`$Line` stays 1, so
+`Out[]` is `Out[0]` and comes back symbolic rather than erroring) and that
+**`MatchQ[res, f[___]]` is not a test for "unevaluated"** (`Sort[___]`
+evaluates to `___`, so everything matches — this would have fabricated a
+`Maybe` for `Sort` and `Reverse`). Also: doc examples run on the real
+machine and some write files, so the miner skips cells mentioning
+exporting/writing/process/network symbols and skips the `Applications`,
+`InteractiveExamples` and `NeatExamples` sections; verified that a full
+mining run leaves `git status` clean.
+
 ### Speed (2026-10-24)
 
 Measured on the three "too slow" conformance tests (scaled-down copies,
@@ -938,6 +1055,10 @@ wrappers to primitive element types.
    **ODEs 2026-10-30:** `Wolfram.ODE` (NDSolve/DSolve, the first WL-side
    handle), `tests/ode` (see "Differential equations" under FFI
    marshalling).
+   **Wrapper draft generator 2026-11-27:** `scripts/wrapper-draft.sh`
+   mines a WL function and writes a self-verifying draft wrapper plus a
+   test, calibrated against the wrappers we wrote by hand (see "Wrapper
+   draft generator").
 
 ### Plan (agreed with the user, 2026-10-30), in order
 
@@ -997,7 +1118,8 @@ wrappers to primitive element types.
    processes — done 2026-11-21 (see "Processes"); concurrency — done
    2026-11-25 (see "Concurrency"; `golden001` passes). Left: `json_001`
    speed (a `DoublePow` fast path, or direct style).
-5. **Wrapper draft generator:** given a WL function, read
+5. ✅ **Done 2026-11-27** (see "Wrapper draft generator") —
+   **Wrapper draft generator:** given a WL function, read
    `SyntaxInformation`, `Options` and the documentation examples (see
    [docs/wrapper-mining.md](docs/wrapper-mining.md)), run the examples
    in fresh contexts with time limits, and write a draft wrapper
@@ -1008,7 +1130,7 @@ wrappers to primitive element types.
    drafts, never trusted: mined signatures are too narrow and miss
    exactly the facts wrappers exist to state.
 
-**Next up (as of 2026-11-25, after concurrency).**
+**Next up (as of 2026-11-27, after the wrapper draft generator).**
 Choices put to the user, not yet decided:
 - **`Wolfram.Parallel`** — real parallelism for **pure** functions, over
   `ParallelMap`: a wrapper, not a runtime change. The measurements under
@@ -1020,7 +1142,6 @@ Choices put to the user, not yet decided:
   subkernel launch, getting a `Clo` across the link, and whether Wolfram
   Engine's free licence allows subkernels (this machine is Professional
   with `$MaxLicenseSubprocesses` `Infinity`) — which matters for shipping.
-- **Wrapper draft generator** (item 5 below).
 - Concurrency gaps left deliberately (see "Concurrency"): yields in
   `sleepSec`/`sleepMicro`/`procWait`, which would stop a sleeping thread
   blocking the rest.
@@ -1249,6 +1370,9 @@ scripts/profile.sh build/exec/foo.wl [args...]
 
 # a paclet from a library program (main = Wolfram.Export.library [...])
 scripts/paclet.sh Main.idr Name outdir
+
+# draft a wrapper for a WL function -> build/drafts/<Name>/ (gitignored)
+scripts/wrapper-draft.sh LinearSolve
 ```
 
 **Long runs: never wait silently.** Run long jobs under

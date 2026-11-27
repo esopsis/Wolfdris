@@ -51,3 +51,61 @@ types. Caveat: these are signatures over machine types (`Integer64`,
 **Status: not harvested.** The accessor API wasn't found on a first attempt;
 `tenv["FunctionTypeLookup"]` and `tenv["getAbstractTypes"]` are both wrong.
 Try `Names["Compile\`*"]` and reading the paclet source.
+
+## Verified mechanics (2026-11-27)
+
+The pipeline above is implemented in `scripts/mine-wrapper.wl`, driven by
+`scripts/wrapper-draft.sh`. All three metadata sources work under plain
+`wolframscript -file`, not just through MCP: `SyntaxInformation[Select]` is
+`{"ArgumentsPattern" -> {_, _., _.}}`, `Length[Options[NDSolve]]` is 16, and
+`WolframLanguageData[name, "DocumentationExampleInputs"]` returns in ~1.4 s.
+
+**The shape of the example data.** Each section maps to a list of *cell
+sequences*, and each sequence must be evaluated in order, because later cells
+depend on earlier ones. `Flatten[Values[cells], 1]` gives the sequences.
+
+**Five traps, each of which silently produced wrong observations.** The first
+is the `HoldPattern`/local-variable one already recorded above; it bit again
+even with the note in front of us. The others are new:
+
+| Trap | What happens |
+|---|---|
+| `Extract[held, {1}, Hold][[1]]` | **releases the hold.** Arity was then computed from the *evaluated* result — `LinearSolve` was reported as arity 20. Use `Replace[held, HoldComplete[_[a___]] :> Hold[a]]`: `Length` of that is the arity, and `[[i]]` evaluates argument `i` alone. |
+| `MatchQ[res, f[___]]` as a test for "unevaluated" | **the pattern evaluates first.** `Sort[___]` evaluates to `___`, so *everything* matched and all 36 `Sort` observations were misread as failures — which would have fabricated a `Maybe` for it. `Reverse` behaves the same way; `Total`, `Select` and `LinearSolve` do not, so the bug is silent and function-dependent. A head test is needed. |
+| a head test *alone* | **still misreads a constructor-like result.** `Head[Quantity[3, "Meters"]] === Quantity` and its arguments equal its input, so an unevaluated call and a normal result are indistinguishable. Also require `(List @@ res) === args` — which correctly clears `SparseArray[{1 -> 1.}]`, whose arguments differ — and *report* the remaining ambiguity rather than concluding from it. |
+| `%` | **does not work under `wolframscript -file`.** The kernel never numbers an input line (`$Line` stays 1), so `Out[]` is `Out[0]`, which is undefined — and comes back as a symbolic `Out[0]` rather than an error, poisoning the observation invisibly. Substitute the prior results explicitly, with `Rule`: a `RuleDelayed` RHS replaced inside `HoldComplete` is inserted unevaluated (the gotcha above, again). `Out` is `Protected`, so emulating a cell session by assigning `Out[i]` is not an option. |
+| any sentinel in the prior-results list | **flows back in as data through `%`.** A timed-out or skipped cell's placeholder reached a later call three times over, in three different disguises (a string, a symbol, `Null`), each time producing a fake "unevaluated" observation with a domain message. Use one marker and check for it in exactly one place. |
+
+**Doc examples run on the real machine.** `Sort`'s examples create a file;
+others plot, deploy or fetch. Stray `Print` output and unrelated functions'
+messages both reach stdout *through* `Quiet`, so
+`Block[{$Output = {}, $Messages = {}}, ...]` is mandatory (the precedent is
+`runtime.wl`'s own `$Messages = {}`). The miner also skips any cell mentioning
+an exporting, writing, process-starting or network symbol, and skips the
+`Applications`, `InteractiveExamples` and `NeatExamples` sections. Verified:
+a full mining run leaves `git status` clean.
+
+**Messages are the failure signal, and they need classifying.** An
+argument-domain message (`LinearSolve::matrix`, `Sort::normal`) reports a call
+the Idris type statically excludes, so it is *not* evidence that the function
+is partial; a genuine-failure message (`LinearSolve::nosol`) is. `LinearSolve`'s
+21 usable observations include 4 that did not evaluate: 2 with `::nosol`, 1
+with only `::modp`, 1 silent. Drafting `Maybe` from the raw count would have
+been right here by luck; for the next function it will not be.
+
+**Observation counts are not stable** — 29 for `Total` in the prototype above,
+25 later, 21 after the section filter. Calibrate on the *drafted type*, never
+on a count.
+
+**`fromWL` for `Double` accepts exact WL integers and rationals**
+(`{1,2,3}` → `[1.0, 2.0, 3.0]`, `{3/14, 5/28}` → `[0.214…, 0.178…]`), so
+widening a mixed numeric position to `Double` is safe. `Rational` has no
+`Marshal` instance, so it has nowhere narrower to go.
+
+**A mined example is not automatically a test of a widened wrapper.** WL's
+examples mostly use exact integer matrices; for a singular or underdetermined
+system exact and machine arithmetic genuinely disagree, and one `LinearSolve`
+example is exactly inconsistent (WL returns nothing) but solvable
+approximately — so the `Double` draft answers `Just …` where WL answered
+nothing. Those observations are recorded as evidence, commented out, rather
+than run.
