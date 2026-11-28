@@ -1252,6 +1252,9 @@ wrappers to primitive element types.
    `tests/data` (see "Data" under FFI marshalling).
    **Paclets round 2 2026-10-30:** IO exports, records and symbolic
    expressions from notebooks (`tests/paclet2`; Distribution → Paclets).
+   **Paclet archives 2026-11-27:** `scripts/paclet.sh --archive` and
+   [docs/distribution.md](docs/distribution.md) — the installable
+   `.paclet` file and the install doc (Distribution → Paclets, round 3).
    **ODEs 2026-10-30:** `Wolfram.ODE` (NDSolve/DSolve, the first WL-side
    handle), `tests/ode` (see "Differential equations" under FFI
    marshalling).
@@ -1341,10 +1344,9 @@ wrappers to primitive element types.
 **Next up (as of 2026-11-27, after finishing conformance).**
 Build steps 1--4 are done; step 5 (grow the wrapper library) is open-ended by
 design. Choices put to the user, not yet decided:
-- **Shareable v0.1** — installable `.paclet` archives and install docs. Linux
-  support landed 2026-11-23 and conformance is closed, so this is the
-  remaining gap between "works on our two machines" and "someone else can try
-  it". Medium effort, no plan mode.
+- ✅ **Shareable v0.1** — done 2026-11-27: `scripts/paclet.sh --archive` and
+  [docs/distribution.md](docs/distribution.md). See "Round 3" under
+  Distribution → Paclets.
 - **`Wolfram.Parallel`** — real parallelism for **pure** functions, over
   `ParallelMap`: a wrapper, not a runtime change. The measurements under
   "Concurrency" are what rule it in — a pure function shares nothing, so it
@@ -1582,6 +1584,7 @@ scripts/profile.sh build/exec/foo.wl [args...]
 
 # a paclet from a library program (main = Wolfram.Export.library [...])
 scripts/paclet.sh Main.idr Name outdir
+scripts/paclet.sh --archive --version 1.0.0 Main.idr Name dist   # + a .paclet file
 
 # draft a wrapper for a WL function -> build/drafts/<Name>/ (gitignored)
 scripts/wrapper-draft.sh LinearSolve
@@ -1701,7 +1704,8 @@ Asymmetric, and favorably so:
 
 - **Running compiled output**: needs only Wolfram Engine + the generated `.wl`
   + the runtime library. No Idris, no Chez Scheme, nothing to link.
-- **Target: ship as a paclet.** Wrap generated code + runtime, expose entry
+- **Target: ship as a paclet** ([docs/distribution.md](docs/distribution.md)).
+  Wrap generated code + runtime, expose entry
   points, and WL users call it from a normal notebook without knowing Idris
   was involved. This is the version where the project has users beyond us.
   Needs marshalling at the boundary so callers get ordinary lists and numbers,
@@ -1768,6 +1772,56 @@ PacletDirectoryLoad["outdir/PolyFit"]; Needs["PolyFit`"]; PolyFit`fit[3, xs, ys]
   before the call, as with any WL function (`x = 5; deriv[x^2, x]` is
   `deriv[25, 5]`) — documented, not prevented. `varName` gets a
   variable's name for exports that take "the variable".
+
+**Round 3 (2026-11-27): installable archives — "shareable v0.1".** The gap
+between "works on our two machines" and "someone else can try it" was never
+the generated code: it was that a paclet existed only as a *directory*, which
+a recipient has to be told how to `PacletDirectoryLoad`. `scripts/paclet.sh
+--archive` now also writes `Name-Version.paclet`, the single file a user
+installs, and [docs/distribution.md](docs/distribution.md) is the install doc.
+A recipient needs **Wolfram Engine or Mathematica and nothing else** — the
+runtime is already inlined, and the installed paclet is exactly two files
+(`PacletInfo.wl`, `Kernel/Name.wl`, ~40 KB for `tests/paclet`).
+- **`--archive` is opt-in**, because it costs a kernel run (~4 s Linux, ~14 s
+  Windows) and `scripts/test.sh` builds four paclets. Metadata comes from
+  flags (`--version`, `--description`, `--creator`, `--license`,
+  `--wolfram-version`), which go **before** the three positional arguments so
+  they cannot be confused with the Idris options that follow them. `--creator`
+  and `--license` are omitted unless given: the script has no business
+  asserting who wrote someone's code or under what licence.
+- **`"WolframVersion" -> "15.0+"` by default** — the versions Wolfdris is
+  tested against. Earlier kernels are untested, not known to fail, and
+  claiming `14.0+` is the caller's decision, not the script's.
+- **No path conversion needed.** The archive step runs a generated
+  `.archive-<name>.wl` placed *in the output directory*, which finds the
+  paclet relative to `$InputFileName`. `scripts/run-wl` already converts the
+  script path for a Windows kernel, so nothing else has to be. This avoids the
+  env-var route `scripts/wrapper-draft.sh` uses (`WRAPPER_FN`/`WRAPPER_OUT`
+  are not in `WSLENV`, so that path is unverified on Windows).
+- **The test loads the archive, not the directory** (`tests/paclet`): a
+  `paclets` line may now carry paclet.sh options
+  (`PolyFit2 --archive --version 2.0.0`), and `driver.wl` extracts the archive
+  and `PacletDirectoryLoad`s the extracted tree. So the shipping path is
+  exercised end to end without `PacletInstall` writing into the user's
+  `$UserBasePacletsDirectory` — a test has no business doing that. The
+  extraction happens **before** the `$ContextPath` baseline is taken, because
+  `ExtractArchive` loads `ArchiveTools`` contexts of its own.
+
+**WL paclet facts (15.0.1), each verified here:**
+- Installing a **higher** version replaces the installed one (`PacletFind`
+  then shows only the new one). Installing the **same** version gives
+  `$Failed` and `PacletInstall::samevers`; bump the version or pass
+  `ForceVersionInstall -> True`.
+- A **`PacletDirectoryLoad`ed paclet counts as installed** for that
+  same-version check, so a `PacletInstall` in the same kernel fails — and
+  `PacletUninstall` cannot remove it (`PacletUninstall::nodelete`, not in the
+  standard repository). `PacletDirectoryUnload` or a new kernel.
+- `PacletInstall`'s `"InstallLocation"` does **not** take a directory path
+  (`$Failed`), so there is no sandboxed install; extracting the archive is the
+  only way to load one without touching the user's repository.
+- An archive extracts to `Name-Version/`, not `Name/`.
+- `PacletObject[File["…paclet"]]` reads the metadata straight out of the
+  archive, which is what the test asserts.
 
 ## Conventions
 

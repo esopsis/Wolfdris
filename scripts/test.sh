@@ -3,9 +3,9 @@
 # Wolfdris, run both, and diff stdout. A test with a tests/<name>/expected
 # file is a golden test instead: wolfram only (with the wolfram package),
 # diffed against that file. A test with a driver.wl is a paclet test: Main.idr
-# is built as each paclet named in tests/<name>/paclets, and driver.wl's
-# output is diffed against expected. Run inside WSL/Linux after
-# scripts/build.sh.
+# is built as each paclet named in tests/<name>/paclets (a line is a name,
+# optionally followed by scripts/paclet.sh options), and driver.wl's output is
+# diffed against expected. Run inside WSL/Linux after scripts/build.sh.
 # Usage: scripts/test.sh [name...]
 set -uo pipefail
 export PATH="$HOME/.idris2/bin:$PATH"
@@ -30,9 +30,12 @@ for name in "${names[@]}"; do
     # Paclet test: build Main.idr as the paclets named in `paclets` (into
     # build/paclet), then run driver.wl, which loads and calls them.
     ok=1; : > build_wl.log
-    while read -r p; do
+    while read -r p opts; do
       [ -n "$p" ] || continue
-      "$repo/scripts/paclet.sh" Main.idr "$p" build/paclet >> build_wl.log 2>&1 || ok=0
+      # $opts is deliberately unquoted: a paclets line may carry paclet.sh
+      # options, e.g. "PolyFit2 --archive --version 2.0.0".
+      # shellcheck disable=SC2086
+      "$repo/scripts/paclet.sh" $opts Main.idr "$p" build/paclet >> build_wl.log 2>&1 || ok=0
     done < paclets
     if [ "$ok" -eq 0 ]; then
       echo "FAIL $name (paclet build)"; cat build_wl.log

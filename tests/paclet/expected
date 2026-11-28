@@ -1,3 +1,6 @@
+archive: "PolyFit2-2.0.0.paclet" -> True
+archive metadata: {"2.0.0", "15.0+"}
+archive contents: {"Kernel", "PacletInfo.wl", "PolyFit2-2.0.0", "PolyFit2.wl"}
 added contexts: {"PolyFit`", "PolyFit2`"}
 usage: "fit[d, xs, ys] fits a degree-d polynomial to the points (xs, ys); coefficients lowest degree first."
 fit: {3, -5/2, -3/2, 1}
@@ -16,5 +19,5 @@ wrong element: Failure["IdrisError", <|"MessageTemplate" -> "fromWL: item 2: exp
 crash: Failure["IdrisError", <|"MessageTemplate" -> "boom!"|>]
 after the crash: 0
 deep recursion: 5000050000
-second paclet: 55
+second paclet, from the archive: 55
 globals unchanged: True

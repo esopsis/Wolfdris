@@ -173,12 +173,14 @@ Experimental, but substantial and tested:
 
 ## Requirements
 
-Developed and tested on **Windows 11 with WSL 2 (Ubuntu)**:
+Developed and tested on **native Linux** (Linux Mint 22.3 / Ubuntu 24.04)
+and on **Windows 11 with WSL 2 (Ubuntu)**, where the compiler runs in WSL
+and the Wolfram kernel on Windows. macOS is untested.
 
 - **Wolfram**: Mathematica or the free Wolfram Engine, with `wolframscript`
-  (tested with Wolfram Language 15.1). The Windows install is used from
-  WSL; set `WOLFRAMSCRIPT` to point elsewhere. Other platforms should be
-  close but are untested.
+  (tested with Wolfram Language 15.0 and 15.1). A `wolframscript` on `PATH`
+  is used if there is one, otherwise the Windows install; override with
+  `WOLFRAMSCRIPT`.
 - **Idris 2 v0.8.0** with its compiler API, built from source by
   `scripts/build-idris.sh` (needs `chezscheme build-essential git libgmp-dev`).
 
@@ -201,11 +203,13 @@ build/exec/hello                                      # runs it with wolframscri
 scripts/wolfdris -p wolfram --cg wolfram Main.idr -o main
 
 # tests
-scripts/test.sh               # all tests (~13 min), or name some: scripts/test.sh polyfit
-scripts/conformance.sh        # Idris's own test suite (~35 min)
+scripts/test.sh               # all tests (~4 min), or name some: scripts/test.sh polyfit
+scripts/conformance.sh        # Idris's own test suite (~17 min)
 ```
 
-Each run pays ~14 s of Wolfram kernel startup.
+Every run pays for starting a Wolfram kernel: ~3.5 s on Linux, ~14 s for the
+Windows `wolframscript` used from WSL, which is why the suites above take
+about three times as long there.
 
 ## The wrapper library
 
@@ -266,7 +270,9 @@ select p xs = let ys : List a = fromWL (prim__select (toWL (toList xs)) (toWL p)
 ### Making a paclet
 
 ```bash
-scripts/paclet.sh Main.idr PolyFit outdir     # outdir/PolyFit/{PacletInfo.wl, Kernel/PolyFit.wl}
+scripts/paclet.sh Main.idr PolyFit outdir               # a directory to PacletDirectoryLoad
+scripts/paclet.sh --archive --version 1.0.0 \
+  Main.idr PolyFit dist                                 # dist/PolyFit-1.0.0.paclet, one file to send
 ```
 
 `Main.idr`'s `main` registers the exports (`library [fn1 …, fn3 …]`;
@@ -276,6 +282,11 @@ back in the caller's terms.
 The paclet carries its own copy of the runtime under its own contexts, so
 several Idris paclets can be loaded into one kernel, and loading one
 changes no global settings.
+
+The archive is what you give someone else: `PacletInstall` it and they need
+only Wolfram — no Idris, no Wolfdris, no WSL. Metadata, updating,
+uninstalling and the traps around developing without installing are in
+[docs/distribution.md](docs/distribution.md).
 
 ## How it works
 
@@ -322,7 +333,7 @@ lib/                   the wrapper library (package "wolfram")
 tests/                 differential, golden and paclet tests
 conformance/           runner for Idris 2's own test suite
 scripts/               build, test, paclet, profiling and watchdog scripts
-docs/                  reference notes (setup, Idris backend API, conformance, wrapper mining)
+docs/                  reference notes (setup, distribution, backend API, conformance, mining)
 CLAUDE.md              the design log
 ```
 
